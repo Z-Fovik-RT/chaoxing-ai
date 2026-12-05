@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通 · AI智脑Pro
 // @namespace    https://github.com/Z-Fovik-RT/chaoxing-ai
-// @version      1.3.14
+// @version      1.4.13
 // @description  学习通AI智脑Pro | AI+题库双引擎自动答题 | 视频音频倍速播放 | 字体解密 | 章节自动导航 | 粘贴限制绕过 | 题目一键复制 | 反检测增强 | 作业/考试全自动 | 截图OCR搜题
 // @author       Z-Fovik-RT
 // @homepage     https://github.com/Z-Fovik-RT/chaoxing-ai
@@ -18,6 +18,7 @@
 // @antifeature  payment AI功能需用户自备API Key（费用自担）
 // @antifeature  membership 题库功能需付费Token，由题库作者发放
 // @match        *://*.chaoxing.com/*
+// @match        https://*.xuexitong.com/*
 // @match        *://*.edu.cn/*
 // @connect      *
 // @run-at       document-end
@@ -25,6 +26,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_info
 // @grant        GM_getResourceText
 // @grant        GM_setClipboard
@@ -46,18 +48,23 @@
 // @downloadURL  https://raw.githubusercontent.com/Z-Fovik-RT/chaoxing-ai/main/chaoxing-ai.user.js
 // ==/UserScript==
 
+(function () {
+    'use strict';
+    var cxaiPrivateBridge = Object.create(null);
+    function cxai_privateAlert(options) {
+        if (typeof cxaiPrivateBridge.alert === 'function') return cxaiPrivateBridge.alert(options);
+        var accepted = false;
+        try { accepted = confirm((options.title || '提示') + '\n' + (options.text || '')); } catch (_) {}
+        return Promise.resolve(accepted);
+    }
+
 try { (function() {
      'use strict';
 
-// ★ 尽早暴露 cxai_getAnswer，确保即使后续代码崩溃，划词搜题模块仍能调用
-// 函数声明提升使 cxai_getAnswer 在 IIFE 内任意位置可用
-try {
-    if (typeof cxai_getAnswer === 'function') {
-        if (typeof unsafeWindow !== 'undefined') unsafeWindow.cxai_getAnswer = cxai_getAnswer;
-        if (typeof window !== 'undefined') window.cxai_getAnswer = cxai_getAnswer;
-        if (typeof top !== 'undefined' && top !== window) { try { top.cxai_getAnswer = cxai_getAnswer; } catch(_e) {} }
-    }
-} catch(_e) { /* 忽略 */ }
+// 独立模块通过同一沙箱内的私有桥接共享函数，不将付费请求能力暴露到网页。
+cxaiPrivateBridge.getAnswer = cxai_getAnswer;
+cxaiPrivateBridge.alert = cxaiAlert;
+cxaiPrivateBridge.fontEnabled = cxai_isFontDecryptEnabled;
 
 // 解决失去焦点暂停视频与后台检测问题
 try {
@@ -79,8 +86,9 @@ try {
 }
 
 
-// 基于 GM_getValue/GM_setValue 实现跨子域名共享的 localStorage 代理（安全且支持域名隔离版）
+// 普通配置兼容网页存储；凭据仅保存在脚本管理器的隔离存储中。
 var localStorage = {
+    _pendingSensitive: Object.create(null),
     _getPrefix: function () {
         try {
             var host = window.location.hostname;
@@ -90,29 +98,109 @@ var localStorage = {
             return '';
         }
     },
+    _isSensitive: function (key) {
+        return /customProviders|api.?keys?|secret|token|password|cookie|credential|authorization/i.test(String(key));
+    },
+    _pageStores: function () {
+        var stores = [];
+        try { if (window.localStorage) stores.push(window.localStorage); } catch (_) {}
+        try {
+            if (typeof top !== 'undefined' && top !== window && top.localStorage && stores.indexOf(top.localStorage) === -1) stores.push(top.localStorage);
+        } catch (_) {}
+        return stores;
+    },
+    _removePageCopies: function (key) {
+        this._pageStores().forEach(function (store) {
+            try { store.removeItem(key); } catch (_) {}
+        });
+    },
+    _persistSensitive: function (key, value) {
+        var self = this;
+        var prefixedKey = this._getPrefix() + key;
+        var pending = { value: String(value), asynchronous: false };
+        this._pendingSensitive[prefixedKey] = pending;
+        function completed() {
+            if (self._pendingSensitive[prefixedKey] === pending) delete self._pendingSensitive[prefixedKey];
+            self._removePageCopies(key);
+        }
+        function failed() {
+            if (self._pendingSensitive[prefixedKey] === pending) delete self._pendingSensitive[prefixedKey];
+            console.warn('[AI智脑Pro] 凭据迁移未完成，已保留原配置');
+        }
+        try {
+            var result = GM_setValue(prefixedKey, pending.value);
+            if (result && typeof result.then === 'function') {
+                pending.asynchronous = true;
+                Promise.resolve(result).then(completed, failed);
+            } else if (GM_getValue(prefixedKey) === pending.value) completed();
+            return true;
+        } catch (_) {
+            failed();
+            return false;
+        }
+    },
     getItem: function (key) {
         var prefixedKey = this._getPrefix() + key;
-        var val = undefined;
-        try { val = GM_getValue(prefixedKey); } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
-        if (val === undefined || val === null) {
-            try {
-                val = window.localStorage.getItem(key);
-                if (val !== null) GM_setValue(prefixedKey, val);
-            } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
+        var val;
+        var sensitive = this._isSensitive(key);
+        try { val = GM_getValue(prefixedKey); } catch (_) {}
+        var pending = sensitive && this._pendingSensitive[prefixedKey];
+        if (pending) {
+            if (!pending.asynchronous && val === pending.value) {
+                delete this._pendingSensitive[prefixedKey];
+                this._removePageCopies(key);
+            }
+            return pending.value;
         }
-        return (val !== undefined && val !== null) ? val : null;
+        if (val !== undefined && val !== null) {
+            if (sensitive) this._removePageCopies(key);
+            return val;
+        }
+        var stores = this._pageStores();
+        for (var i = 0; i < stores.length; i++) {
+            try { val = stores[i].getItem(key); } catch (_) { val = null; }
+            if (val !== undefined && val !== null) break;
+        }
+        if (val !== undefined && val !== null) {
+            if (sensitive) this._persistSensitive(key, val);
+            else {
+                try { GM_setValue(prefixedKey, val); } catch (_) {}
+            }
+            return val;
+        }
+        return null;
     },
     setItem: function (key, value) {
+        if (this._isSensitive(key)) {
+            this._persistSensitive(key, value);
+            return;
+        }
         var prefixedKey = this._getPrefix() + key;
-        try { GM_setValue(prefixedKey, String(value)); } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
-        try { window.localStorage.setItem(key, String(value)); } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
+        try { GM_setValue(prefixedKey, String(value)); } catch (e) { console.warn('[AI智脑Pro] 配置保存失败'); }
+        try { window.localStorage.setItem(key, String(value)); } catch (_) {}
     },
     removeItem: function (key) {
-        var prefixedKey = this._getPrefix() + key;
-        try { GM_deleteValue(prefixedKey); } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
-        try { window.localStorage.removeItem(key); } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
+        delete this._pendingSensitive[this._getPrefix() + key];
+        try { GM_deleteValue(this._getPrefix() + key); } catch (_) {}
+        this._removePageCopies(key);
+    },
+    migrateSensitive: function () {
+        var self = this;
+        var keys = ['cxaiSetting.apiKey', 'cxaiSetting.apiKeys', 'cxaiSetting.customProviders',
+            'cxaiSetting.n1ApiKey', 'cxaiSetting.bzmApiKey', 'cxaiSetting.ernieToken',
+            'cxaiSetting.dxsCookie', 'cxaiSetting.dxsCookieDomains'];
+        this._pageStores().forEach(function (store) {
+            try {
+                for (var i = 0; i < store.length; i++) {
+                    var key = store.key(i);
+                    if (key && key.indexOf('cxaiSetting.') === 0 && self._isSensitive(key) && keys.indexOf(key) === -1) keys.push(key);
+                }
+            } catch (_) {}
+        });
+        keys.forEach(function (key) { self.getItem(key); });
     }
 };
+localStorage.migrateSensitive();
 
 /*
 ╔═══════════════════════════════════════════════════════════════════════╗
@@ -303,135 +391,41 @@ function n1_splitAnswer(answer) {
 
 // =============== N1搜题答案处理 ===============
 // 单选题/多选题/判断题/填空题/简答题 的匹配逻辑与 N1 原版保持一致
+function cxai_matchBankChoiceAnswers(answerList, optionsArr, type) {
+    if (!Array.isArray(answerList) || !answerList.length || !Array.isArray(optionsArr) || !optionsArr.length) return null;
+    var matched = [];
+    for (var i = 0; i < answerList.length; i++) {
+        var answer = answerList[i], indices;
+        if (typeof answer === 'number') {
+            if (!Number.isInteger(answer) || answer < 0 || answer >= optionsArr.length) return null;
+            indices = [answer];
+        } else {
+            if (typeof answer !== 'string' || !answer.trim()) return null;
+            if (type === 1) indices = cxaiFindMultipleIndices(optionsArr, answer);
+            else {
+                var idx = cxaiFindAnswerIndex(optionsArr, answer);
+                indices = idx >= 0 ? [idx] : [];
+            }
+        }
+        if (!indices.length) return null;
+        indices.forEach(function (idx) { if (matched.indexOf(idx) === -1) matched.push(idx); });
+    }
+    return type === 1 ? matched : matched.length === 1 ? matched[0] : null;
+}
+
 function cxaiProcessN1Answer(answerList, optionsArr, type) {
-    if (!answerList || answerList.length === 0) {
-        console.log('[AI智脑Pro-N1搜题] 答案列表为空');
-        return null;
-    }
-
-    // 填空题/简答题：直接返回答案文本
-    if (type === 2 || type === 4) {
-        return answerList.map(function(a) { return String(a); }).join('\n');
-    }
-
-    // 判断题
+    if (!Array.isArray(answerList) || !answerList.length) return null;
+    if (type === 2 || type === 4) return answerList.map(function (answer) { return String(answer); }).join('\n');
     if (type === 3) {
-        var ansText = String(answerList[0]);
-        if (typeof answerList[0] === 'number') {
-            return answerList[0] === 0 ? '正确' : '错误';
-        }
-        var trueKeywords = '正确|是|对|√|T|ri';
-        if (trueKeywords.indexOf(ansText) !== -1 || trueKeywords.toLowerCase().indexOf(ansText.toLowerCase()) !== -1) {
-            return '正确';
-        }
-        return '错误';
+        var value = answerList[0];
+        var judge = typeof value === 'number' ? value === 0 ? 'true' : value === 1 ? 'false' : null : cxai_parseJudgeAnswer(value);
+        return judge === null ? null : judge === 'true' ? '正确' : '错误';
     }
-
-    // 单选题/多选题
-    var targetIndices = [];
-    for (var k = 0; k < answerList.length; k++) {
-        var ans = answerList[k];
-
-        // 数字索引直接用
-        if (typeof ans === 'number' && Number.isInteger(ans)) {
-            if (ans >= 0 && ans < (optionsArr ? optionsArr.length : 10)) {
-                targetIndices.push(ans);
-                continue;
-            }
-        }
-
-        ans = String(ans);
-
-        // 字母索引匹配（如 "B" → 1, "d" → 3）
-        if (ans.length === 1 && /^[A-Ga-g]$/.test(ans)) {
-            targetIndices.push(ans.toUpperCase().charCodeAt(0) - 65);
-            continue;
-        }
-
-        // ★ N1 格式：选项文本用 # 分隔（如 "选项A文本#选项B文本"）
-        if (ans.indexOf('#') !== -1 && optionsArr && optionsArr.length > 0) {
-            var parts = ans.split('#');
-            for (var pi = 0; pi < parts.length; pi++) {
-                var partText = parts[pi].trim();
-                if (!partText) continue;
-                var partNorm = n1_normalizeForCompare(partText);
-                for (var pj = 0; pj < optionsArr.length; pj++) {
-                    var optNorm = n1_normalizeForCompare(optionsArr[pj]);
-                    if (optNorm === partNorm || optNorm.indexOf(partNorm) !== -1 || partNorm.indexOf(optNorm) !== -1) {
-                        if (targetIndices.indexOf(pj) === -1) targetIndices.push(pj);
-                        break;
-                    }
-                }
-            }
-            if (targetIndices.length > 0) continue;
-        }
-
-        // ★ 多选题：先用 n1_splitAnswer 拆分
-        var ansParts = null;
-        if (type === 1) {
-            ansParts = n1_splitAnswer(ans);
-        }
-
-        // 数字字符串（如 "2"）也当索引
-        if (/^\d+$/.test(ans)) {
-            var numIdx = parseInt(ans, 10);
-            if (numIdx >= 0 && numIdx < (optionsArr ? optionsArr.length : 10)) {
-                targetIndices.push(numIdx);
-                continue;
-            }
-        }
-
-        // 文本匹配
-        if (optionsArr) {
-            var normalizedAns = n1_normalizeForCompare(ans);
-            for (var j = 0; j < optionsArr.length; j++) {
-                var normalizedOpt = n1_normalizeForCompare(optionsArr[j]);
-                if (normalizedOpt === normalizedAns || normalizedOpt.indexOf(normalizedAns) !== -1 || normalizedAns.indexOf(normalizedOpt) !== -1) {
-                    targetIndices.push(j);
-                    break;
-                }
-            }
-        }
-
-        // ★ 多选题：对拆分后的每一段也做匹配
-        if (type === 1 && ansParts && ansParts.length > 1) {
-            for (var ak = 0; ak < ansParts.length; ak++) {
-                var partAns = ansParts[ak];
-                if (!partAns) continue;
-                var partAnsNorm = n1_normalizeForCompare(partAns);
-                for (var aj = 0; aj < optionsArr.length; aj++) {
-                    var partOptNorm = n1_normalizeForCompare(optionsArr[aj]);
-                    if (partOptNorm === partAnsNorm || partOptNorm.indexOf(partAnsNorm) !== -1 || partAnsNorm.indexOf(partOptNorm) !== -1) {
-                        if (targetIndices.indexOf(aj) === -1) targetIndices.push(aj);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (targetIndices.length === 0) {
-        console.log('[AI智脑Pro-N1搜题] 无法匹配任何选项');
-        return null;
-    }
-
-    console.log('[AI智脑Pro-N1搜题] 最终匹配索引:', targetIndices);
-
-    // 单选：返回单个索引
-    if (type === 0) return targetIndices[0];
-    // 多选：返回去重后的索引数组
-    if (type === 1) {
-        var unique = [];
-        for (var u = 0; u < targetIndices.length; u++) {
-            if (unique.indexOf(targetIndices[u]) === -1) unique.push(targetIndices[u]);
-        }
-        return unique;
-    }
-    return targetIndices[0];
+    return cxai_matchBankChoiceAnswers(answerList, optionsArr, type);
 }
 
 // N1搜题查询函数
-function cxaiQueryN1Tiku(questionText, options, type) {
+function cxaiQueryN1Tiku(questionText, options, type, sendRequest) {
     // N1 内部无需操作外层全局超时定时器，定义空函数避免 ReferenceError
     var _clearBankTimer = function() {};
     return new Promise(function(resolve) {
@@ -471,7 +465,7 @@ function cxaiQueryN1Tiku(questionText, options, type) {
             }
             
             console.log('[AI智脑Pro-N1搜题] 请求接口' + (index + 1) + ':', apiUrl);
-            GM_xmlhttpRequest({
+            (sendRequest || GM_xmlhttpRequest)({
                 method: 'POST',
                 url: apiUrl,
                 headers: {'Content-Type': 'application/x-www-form-urlencoded'},
@@ -530,7 +524,7 @@ function cxaiQueryN1Tiku(questionText, options, type) {
                     _clearBankTimer();
                     tryServer(index + 1);
                 }
-            });
+            }, function () { resolve(null); });
         }
         tryServer(0);
     });
@@ -609,7 +603,13 @@ function cxaiBuildRequest(format, userMsg, opts) {
         model: opts.model,
         messages: [
             { role: 'system', content: _prompt },
-            { role: 'user', content: userMsg },
+            { role: 'user', content: opts.imageData ? (function () {
+                if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/.test(String(opts.imageData)) || opts.imageData.length > 4 * 1024 * 1024) {
+                    throw new Error('题目图片输入无效');
+                }
+                return [{ type: 'text', text: String(userMsg || '请根据当前题目图片作答，并遵守答案格式。') },
+                    { type: 'image_url', image_url: { url: opts.imageData, detail: 'auto' } }];
+            })() : userMsg },
         ],
         temperature: opts.temperature,
         max_tokens: opts.rawMode ? Math.max(opts.maxTokens, 4096) : opts.maxTokens,
@@ -687,11 +687,10 @@ function cxaiGetProviderConfig() {
     
     // 获取启用模型列表，用于过滤
     var enabledModels = cxai_getEnabledModels();
-    var hasEnabledModels = enabledModels.length > 0;
+    if (!enabledModels.length) return { key: '', provider: null, apiKey: '', model: '' };
     
     // 辅助：检查 provider+model 是否启用
     function isEnabled(pKey, mName) {
-        if (!hasEnabledModels) return true;
         return enabledModels.indexOf(pKey + ':' + mName) !== -1;
     }
     
@@ -713,24 +712,7 @@ function cxaiGetProviderConfig() {
         // 如果没有选中的，尝试找第一个可用的
         var all = cxai_getAllProviders();
         var found = findFirstEnabled(all);
-        if (!found) {
-            // 回退到第一个 provider（未配置启用列表时）
-            var keys = Object.keys(all);
-            if (keys.length === 0) {
-                return { key: '', provider: null, apiKey: '', model: '' };
-            }
-            providerKey = keys[0];
-            provider = all[providerKey];
-            localStorage.setItem('cxaiSetting.provider', providerKey);
-            var apiKey = '';
-            try {
-                var _keys = JSON.parse(localStorage.getItem('cxaiSetting.apiKeys') || '{}');
-                apiKey = _keys[providerKey] || '';
-            } catch (e) { apiKey = localStorage.getItem('cxaiSetting.apiKey') || ''; }
-            if (!apiKey && provider.isCustom && provider.apiKey) apiKey = provider.apiKey;
-            var model = localStorage.getItem('cxaiSetting.model') || (provider.models && provider.models[0]) || '';
-            return { key: providerKey, provider: provider, apiKey: apiKey, model: model };
-        }
+        if (!found) return { key: '', provider: null, apiKey: '', model: '' };
         providerKey = found.key;
         provider = found.provider;
         localStorage.setItem('cxaiSetting.provider', providerKey);
@@ -755,7 +737,7 @@ function cxaiGetProviderConfig() {
     var model = localStorage.getItem('cxaiSetting.model') || (provider.models && provider.models[0]) || '';
     
     // 如果当前模型未启用，找第一个启用的模型
-    if (hasEnabledModels && model && !isEnabled(providerKey, model)) {
+    if (model && !isEnabled(providerKey, model)) {
         for (var i = 0; i < provider.models.length; i++) {
             if (isEnabled(providerKey, provider.models[i])) {
                 model = provider.models[i];
@@ -766,7 +748,7 @@ function cxaiGetProviderConfig() {
     }
     
     // 如果当前 provider 没有启用模型，切换到第一个有启用模型的 provider
-    if (hasEnabledModels && provider.models) {
+    if (provider.models) {
         var anyEnabled = false;
         for (var j = 0; j < provider.models.length; j++) {
             if (isEnabled(providerKey, provider.models[j])) { anyEnabled = true; break; }
@@ -795,18 +777,23 @@ function cxaiGetProviderConfig() {
 
 // 检查模型是否在启用列表中（未配置时默认全部启用）
 function cxai_isModelEnabled(providerId, modelName) {
-    try {
-        var enabled = JSON.parse(localStorage.getItem('cxaiSetting.enabledModels') || '[]');
-        if (enabled.length === 0) return true; // 未配置时默认全部启用
-        return enabled.indexOf(providerId + ':' + modelName) !== -1;
-    } catch (e) { return true; }
+    return cxai_getEnabledModels().indexOf(providerId + ':' + modelName) !== -1;
 }
 
 // 获取所有启用的模型标识
 function cxai_getEnabledModels() {
     try {
-        return JSON.parse(localStorage.getItem('cxaiSetting.enabledModels') || '[]');
+        var raw = localStorage.getItem('cxaiSetting.enabledModels');
+        if (raw !== null) {
+            var saved = JSON.parse(raw);
+            return Array.isArray(saved) ? saved.filter(function (key) { return typeof key === 'string'; }) : [];
+        }
     } catch (e) { return []; }
+    var all = cxai_getAllProviders(), enabled = [];
+    Object.keys(all).forEach(function (key) {
+        (all[key].models || []).forEach(function (model) { enabled.push(key + ':' + model); });
+    });
+    return enabled;
 }
 function cxai_setEnabledModels(list) {
     try { localStorage.setItem('cxaiSetting.enabledModels', JSON.stringify(list)); } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
@@ -815,7 +802,7 @@ function cxai_setEnabledModels(list) {
 // 设置模型启用状态
 function cxai_setModelEnabled(providerId, modelName, enabled) {
     try {
-        var list = JSON.parse(localStorage.getItem('cxaiSetting.enabledModels') || '[]');
+        var list = cxai_getEnabledModels();
         var key = providerId + ':' + modelName;
         if (enabled) {
             if (list.indexOf(key) === -1) list.push(key);
@@ -857,9 +844,9 @@ function cxai_setModelPriority(list) {
 // 把 providerId:modelName 格式化为 "Provider名称 / 模型名"
 function cxai_formatModelKey(key) {
     if (!key || typeof key !== 'string') return '';
-    var parts = key.split(':');
-    if (parts.length !== 2) return cxai_escapeHtml(key);
-    var pKey = parts[0], mName = parts[1];
+    var colon = key.indexOf(':');
+    if (colon < 1) return cxai_escapeHtml(key);
+    var pKey = key.slice(0, colon), mName = key.slice(colon + 1);
     var all = cxai_getAllProviders ? cxai_getAllProviders() : {};
     var provider = all[pKey];
     var pName = provider ? (provider.name || pKey) : pKey;
@@ -871,11 +858,11 @@ function cxai_syncCurrentModelToPriority() {
     var priority = cxai_getModelPriority();
     if (priority.length === 0) return;
     var first = priority[0];
-    var parts = first.split(':');
-    if (parts.length !== 2) return;
-    var pKey = parts[0], mName = parts[1];
+    var colon = first.indexOf(':');
+    if (colon < 1) return;
+    var pKey = first.slice(0, colon), mName = first.slice(colon + 1);
     var all = cxai_getAllProviders();
-    if (!all[pKey] || (all[pKey].models || []).indexOf(mName) === -1) return;
+    if (!all[pKey] || (all[pKey].models || []).indexOf(mName) === -1 || !cxai_isModelEnabled(pKey, mName)) return;
     localStorage.setItem('cxaiSetting.provider', pKey);
     localStorage.setItem('cxaiSetting.model', mName);
 }
@@ -883,31 +870,23 @@ function cxai_syncCurrentModelToPriority() {
 // 根据当前 provider+model 和优先级列表，构建重试顺序
 function cxai_buildRetrySequence(providerKey, modelName) {
     var priority = cxai_getModelPriority();
-    if (priority.length === 0) return [{ key: providerKey, model: modelName }]; // 无优先级配置时只试当前模型
-
-    var seq = [];
-    var seen = {};
-
-    // 按全局优先级排序：优先级列表中越靠前的越先尝试
+    var providers = cxai_getAllProviders();
+    var seq = [], seen = {};
+    function add(key, model) {
+        var provider = providers[key];
+        var id = key + ':' + model;
+        if (!provider || !model || seen[id] || !cxai_isModelEnabled(key, model)) return;
+        if (Array.isArray(provider.models) && provider.models.indexOf(model) === -1) return;
+        seen[id] = true;
+        seq.push({ key: key, model: model });
+    }
+    add(providerKey, modelName);
     for (var i = 0; i < priority.length; i++) {
-        var parts = priority[i].split(':');
-        if (parts.length !== 2) continue;
-        var pKey = parts[0], mName = parts[1];
-        var k = pKey + ':' + mName;
-        if (!seen[k] && cxai_isModelEnabled(pKey, mName)) {
-            seq.push({ key: pKey, model: mName });
-            seen[k] = true;
-        }
+        var value = String(priority[i]);
+        var colon = value.indexOf(':');
+        if (colon > 0) add(value.slice(0, colon), value.slice(colon + 1));
     }
-
-    // 如果当前模型不在优先级列表里，作为最后兜底加进去
-    var currentKey = providerKey + ':' + modelName;
-    if (!seen[currentKey] && cxai_isModelEnabled(providerKey, modelName)) {
-        seq.push({ key: providerKey, model: modelName });
-        seen[currentKey] = true;
-    }
-
-    return seq.length > 0 ? seq : [{ key: providerKey, model: modelName }];
+    return seq;
 }
 
 function cxaiGetModelParams(questionType) {
@@ -920,15 +899,14 @@ function cxaiGetModelParams(questionType) {
 }
 
 
-var CXAI_SYSTEM_PROMPT = `你是一个答题助手，只输出答案，不要任何解释。
-单选题：只回复一个大写字母，例如 B
-多选题：只回复字母，用逗号分隔，例如 A,C,D
-填空题：只回复答案文本，多个空用逗号分隔
-判断题：只回复 A（表示正确）或 B（表示错误）
-简答题：直接返回答案内容
-
-重要：不要输出题号、不要输出解析、不要输出多余文字。只输出答案字母或答案文本。
-禁止输出"一个正确的描述"、"直接解决"等描述性文本，必须输出具体的选项字母。`;
+var CXAI_SYSTEM_PROMPT = `你是一个答题助手，遵守当前题目提供的 answer_format，只输出答案，不要解释或题号。
+单选题：只回复一个大写选项字母，例如 B。
+多选题：只回复大写选项字母，用 | 分隔，例如 A|C|D，不要夹杂说明。
+填空题：按所有空的顺序返回 JSON 字符串数组，例如 ["甲","乙"]；一个空也返回单元素数组。每项保留原有标点，不拼接、不复制答案凑数。
+判断题：只回复“正确”或“错误”；无法确定时返回“暂无答案”，不要猜测。
+简答题、论述题：完整回答题目要求，不要省略必要步骤。
+编程题：返回完整代码，保留缩进和换行，不使用 Markdown 围栏。
+无法可靠作答时返回“暂无答案”。`;
 
 var CXAI_RAW_PROMPT = `你是一个专业的题目解析助手。请详细解答用户给出的题目，包含：题目分析、关键知识点、推导过程、最终答案。
 
@@ -957,6 +935,8 @@ var cxai_w = unsafeWindow,
 var cxai_mlist, _defaults, _domList, $subBtn, $saveBtn, $frame_c, $okBtn;
 var _cxaiInitPending = false; // 标记是否有正在进行的章节页初始化等待，避免自动初始化与恢复逻辑重复触发
 var cxai_currentQuestionMeta = null;
+var _cxaiQuestionReview = new Map();
+var _cxaiQuestionReviewSection = null;
 // AI 搜题请求节流：记录下一次可发起请求的时间戳（ms），由 cxai_getAnswer 内部维护
 var _cxaiNextAiAllowedAt = 0;
 // 恢复任务时用的防抖定时器
@@ -1083,6 +1063,7 @@ var _cxaiResumeTimer = null;
     function _ensureFontDecrypted() {
         return new Promise(function (resolve) {
             try {
+                if (!cxai_isFontDecryptEnabled()) { resolve(); return; }
                 if ($('.font-cxsecret').length === 0) { resolve(); return; }
                 if (typeof cxai_decryptFont !== 'function') { resolve(); return; }
                 if (_cxaiFontTableCache || GM_getResourceText('Table')) {
@@ -1713,6 +1694,11 @@ function cxai_isPaused() {
 }
 function cxai_setPaused(val) {
     localStorage.setItem('cxaiSetting._cxaiPaused', val ? 'true' : 'false');
+    if (val) {
+        cxai_cancelStudyTaskLifecycle();
+        cxai_cancelAnswerRequests(false, 'paused');
+        if (_cxaiResumeTimer) { clearTimeout(_cxaiResumeTimer); _cxaiResumeTimer = null; }
+    }
     // 同步当前窗口 / top 窗口的暂停 UI（面板可能挂载在 iframe 中）
     try {
         var _root = document.getElementById('cxai-float-root');
@@ -1827,79 +1813,113 @@ try { $('.navshow').find('a:contains(体验新版)')[0] ? $('.navshow').find('a:
 
 var _cxaiFontTableCache = null;
 
-function cxai_decryptFont() {
-    var font = null;
-    var $tip = $('style:contains(font-cxsecret)');
-    if (!$tip.length) { return; }
-    var fontMatch = $tip.text().match(/base64,([\w\W]+?)'/);
-    if (!fontMatch || !fontMatch[1]) { console.warn('[AI智脑Pro] cxai_decryptFont: 未找到字体 base64 数据'); return; }
-    font = Typr.parse(cxai_base64ToUint8Array(fontMatch[1]));
-    if (!font || !font[0]) { console.warn('[AI智脑Pro] cxai_decryptFont: 字体解析失败'); return; }
-    font = font[0];
-    var tableText = GM_getResourceText('Table');
-    if (!tableText && !_cxaiFontTableCache) {
-        console.warn('[AI智脑Pro] 字体映射表(@resource)加载失败，尝试直接获取...');
-        _cxaiFetchFontTable($tip);
-        return;
-    }
-    var tableStr = tableText || _cxaiFontTableCache;
-    var table = JSON.parse(tableStr);
-    var match = {};
-    for (var i = 19968; i < 40870; i++) {
-        $tip = Typr.U.codeToGlyph(font, i);
-        if (!$tip) continue;
-        $tip = Typr.U.glyphToPath(font, $tip);
-        $tip = md5(JSON.stringify($tip)).slice(24);
-        match[i] = table[$tip];
-    }
-    var matchCount = Object.keys(match).length;
-    console.log('[AI智脑Pro] 字体解密: 映射表 ' + matchCount + ' 个字符, 待解密元素 ' + $('.font-cxsecret').length + ' 个');
-    if (matchCount === 0) { console.warn('[AI智脑Pro] 字体解密: 映射表为空，可能是字体映射表(CDN)加载失败'); return; }
-    $('.font-cxsecret').html(function (index, html) {
-        $.each(match, function (key, value) {
-            key = String.fromCharCode(key);
-            key = new RegExp(key, 'g');
-            value = String.fromCharCode(value);
-            html = html.replace(key, value);
-        });
-        return html;
-    }).removeClass('font-cxsecret');
+var _cxaiFontTableFetchPromise = null;
+var _cxaiFontTableCacheKey = 'cxaiSetting.fontTableCacheV1';
+
+function cxai_parseFontTable(raw) {
+    try {
+        var table = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!table || typeof table !== 'object' || Array.isArray(table)) return null;
+        var keys = Object.keys(table);
+        if (keys.length < 1000 || keys.length > 100000) return null;
+        if (!keys.every(function (key) {
+            var code = table[key];
+            return /^[a-f0-9]{8}$/i.test(key) && Number.isInteger(code) && code > 0 && code <= 65535;
+        })) return null;
+        return table;
+    } catch (_) { return null; }
 }
 
-
-function _cxaiFetchFontTable($tip) {
-    var _fontTableUrls = [
-        'https://116611.xyz/table.json?_=' + Date.now(),
-        'https://www.forestpolice.org/ttf/2.0/table.json?_=' + Date.now()
-    ];
-    var _tryIdx = 0;
-    function _tryNext() {
-        if (_tryIdx >= _fontTableUrls.length) {
-            console.warn('[AI智脑Pro] 所有字体映射表源均失败');
-            return;
-        }
-        var url = _fontTableUrls[_tryIdx++];
-        GM_xmlhttpRequest({
-            method: 'GET',
-            url: url,
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                'Accept': 'application/json, text/plain, */*'
-            },
-            timeout: 10000,
-            onload: function (r) {
-                if (r.status === 200 && r.responseText && r.responseText.length > 100) {
-                    _cxaiFontTableCache = r.responseText;
-                    try { cxai_decryptFont(); } catch (e) { console.warn('[AI智脑Pro] 重试解密失败:', e); }
-                } else {
-                    _tryNext();
-                }
-            },
-            onerror: function () { _tryNext(); },
-            ontimeout: function () { _tryNext(); }
-        });
+function cxai_getFontTable() {
+    var sources = [_cxaiFontTableCache];
+    try { sources.push(GM_getValue(_cxaiFontTableCacheKey, '')); } catch (_) {}
+    try { sources.push(GM_getResourceText('Table')); } catch (_) {}
+    try { sources.push(GM_getResourceText('TableTH')); } catch (_) {}
+    for (var i = 0; i < sources.length; i++) {
+        var table = cxai_parseFontTable(sources[i]);
+        if (!table) continue;
+        var raw = typeof sources[i] === 'string' ? sources[i] : JSON.stringify(table);
+        _cxaiFontTableCache = raw;
+        try { GM_setValue(_cxaiFontTableCacheKey, raw); } catch (_) {}
+        return table;
     }
-    _tryNext();
+    try { GM_deleteValue(_cxaiFontTableCacheKey); } catch (_) {}
+    return null;
+}
+
+function cxai_isFontDecryptEnabled() {
+    var value = localStorage.getItem('cxaiSetting.decrypt');
+    return value === null ? !!cxaiCfg.decrypt : value === 'true';
+}
+
+function cxai_decryptFont() {
+    if (!cxai_isFontDecryptEnabled()) return false;
+    var $styles = $('style:contains(font-cxsecret)');
+    if (!$styles.length || !$('.font-cxsecret').length) return false;
+    var matchFont = $styles.text().match(/base64,([\w\W]+?)["']/);
+    if (!matchFont || !matchFont[1]) return false;
+    var table = cxai_getFontTable();
+    if (!table) {
+        _cxaiFetchFontTable();
+        return false;
+    }
+    var parsed;
+    try { parsed = Typr.parse(cxai_base64ToUint8Array(matchFont[1])); }
+    catch (error) { console.warn('[AI智脑Pro] 字体解析失败:', error.message); return false; }
+    if (!parsed || !parsed[0]) return false;
+    var font = parsed[0], map = Object.create(null);
+    for (var i = 19968; i < 40870; i++) {
+        var gid = Typr.U.codeToGlyph(font, i);
+        if (!gid) continue;
+        var hash = md5(JSON.stringify(Typr.U.glyphToPath(font, gid))).slice(24);
+        if (Object.prototype.hasOwnProperty.call(table, hash)) map[i] = table[hash];
+    }
+    if (!Object.keys(map).length) {
+        console.warn('[AI智脑Pro] 未找到有效字体映射，保留原题目');
+        return false;
+    }
+    $('.font-cxsecret').each(function () {
+        var walker = this.ownerDocument.createTreeWalker(this, 4), nodes = [], node;
+        while ((node = walker.nextNode())) nodes.push(node);
+        nodes.forEach(function (textNode) {
+            textNode.nodeValue = Array.from(textNode.nodeValue).map(function (character) {
+                var mapped = map[character.charCodeAt(0)];
+                return mapped === undefined ? character : String.fromCharCode(mapped);
+            }).join('');
+        });
+        this.classList.remove('font-cxsecret');
+    });
+    return true;
+}
+
+function _cxaiFetchFontTable() {
+    if (!cxai_isFontDecryptEnabled()) return Promise.resolve(null);
+    if (_cxaiFontTableFetchPromise) return _cxaiFontTableFetchPromise;
+    var urls = ['https://116611.xyz/table.json', 'https://tihai.oss-cn-hangzhou.aliyuncs.com/cx_table.json', 'https://www.forestpolice.org/ttf/2.0/table.json'];
+    _cxaiFontTableFetchPromise = new Promise(function (resolve) {
+        var index = 0;
+        function next() {
+            if (index >= urls.length) {
+                console.warn('[AI智脑Pro] 字体表加载失败，保留题目并等待重试');
+                resolve(false);
+                return;
+            }
+            GM_xmlhttpRequest({
+                method: 'GET', url: urls[index++], timeout: 10000,
+                onload: function (response) {
+                    var table = response.status === 200 ? cxai_parseFontTable(response.responseText) : null;
+                    if (!table) { next(); return; }
+                    _cxaiFontTableCache = JSON.stringify(table);
+                    try { GM_setValue(_cxaiFontTableCacheKey, _cxaiFontTableCache); } catch (_) {}
+                    try { cxai_decryptFont(); } catch (error) { console.warn('[AI智脑Pro] 字体还原失败:', error.message); }
+                    resolve(true);
+                },
+                onerror: next, ontimeout: next
+            });
+        }
+        next();
+    }).finally(function () { _cxaiFontTableFetchPromise = null; });
+    return _cxaiFontTableFetchPromise;
 }
 
 function cxai_base64ToUint8Array(base64) {
@@ -2119,33 +2139,399 @@ try {
 
 // 章节答题页面初始化：解析 $mArg 任务点，等待题目容器加载后启动答题循环
 // 同时供「脚本加载时自动启动」与「恢复/启动按钮」复用，配合 _cxaiInitPending 防重复触发
+function cxai_taskModuleType(task) {
+    var property = task && task.property || {};
+    if (property.module === 'knowledgeGraph' || property.module === 'knowledge_graph') return property.module;
+    return task && task.type || property.module;
+}
+
+function cxai_taskIdentityValues(task) {
+    var values = [], source = task || {}, property = source.property || {};
+    [source, property].forEach(function (record) {
+        ['mid', 'objectid', 'objectId', 'workid', 'workId', 'jobid', 'jobId'].forEach(function (key) {
+            var value = record[key];
+            if (value === undefined || value === null || String(value) === '') return;
+            value = String(value);
+            if (values.indexOf(value) < 0) values.push(value);
+            if (/^work-/.test(value) && values.indexOf(value.slice(5)) < 0) values.push(value.slice(5));
+        });
+    });
+    return values;
+}
+
+function cxai_frameMatchesTask(record, identities) {
+    var values = record.identities || [], raw = String(record.raw || '');
+    return identities.some(function (identity) {
+        if (values.indexOf(identity) >= 0) return true;
+        var escaped = identity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp('(?:^|[^A-Za-z0-9_-])' + escaped + '(?=$|[^A-Za-z0-9_-])').test(raw);
+    });
+}
+
+function cxai_matchTaskFrames(tasks, records) {
+    var used = Object.create(null);
+    return tasks.map(function (task) {
+        var identities = cxai_taskIdentityValues(task), candidates = [];
+        records.forEach(function (record, index) {
+            if (!used[index] && identities.length && cxai_frameMatchesTask(record, identities)) candidates.push(index);
+        });
+        if (candidates.length !== 1) return { task: task, record: null, reason: candidates.length ? 'multiple' : 'missing' };
+        used[candidates[0]] = true;
+        return { task: task, record: records[candidates[0]], reason: null };
+    });
+}
+
+function cxai_taskIsAlreadyComplete(task) {
+    return !!task && (task.isPassed === true || task.isPassed === 'true' || task.isPassed === 1 || task.isPassed === '1');
+}
+
+function cxai_collectTaskFrameRecords() {
+    var records = [];
+    $('.wrap .ans-cc .ans-attach-ct, .ans-job-ct').each(function () {
+        var container = this;
+        $(container).find('iframe').each(function () {
+            if (records.some(function (record) { return record.frame === this; }, this)) return;
+            var frame = this, raw = [frame.getAttribute('data') || '', frame.getAttribute('src') || '', container.getAttribute('data') || ''].join(' ');
+            try { raw += ' ' + decodeURIComponent(raw); } catch (_) {}
+            var identities = [];
+            function collect(value) {
+                if (!value || typeof value !== 'object') return;
+                Object.keys(value).forEach(function (key) {
+                    var child = value[key];
+                    if (/^(?:mid|objectid|workid|jobid)$/i.test(key) && child !== undefined && child !== null) identities.push(String(child));
+                    else if (child && typeof child === 'object') collect(child);
+                });
+            }
+            [frame.getAttribute('data'), container.getAttribute('data')].forEach(function (text) {
+                try { collect(JSON.parse(text || '{}')); } catch (_) {}
+            });
+            try {
+                var url = new URL(frame.getAttribute('src') || '', document.baseURI);
+                ['mid', 'objectid', 'objectId', 'workId', 'workid', 'jobid', 'jobId'].forEach(function (key) {
+                    if (url.searchParams.get(key)) identities.push(url.searchParams.get(key));
+                });
+            } catch (_) {}
+            records.push({ frame: frame, container: container, identities: identities, raw: raw });
+        });
+    });
+    return records;
+}
+
+var _cxaiActiveTaskScope = null;
+var _cxaiCardsQueueRoute = null;
+var _cxaiCardsQueueInventory = null;
+var _cxaiTaskAdvanceTimer = null;
+var _cxaiTaskNavigationEpoch = 0;
+
+function cxai_studyDocumentHref(doc) {
+    try { return doc && String(doc.location && doc.location.href || doc.URL || '') || ''; } catch (_) { return ''; }
+}
+
+function cxai_studyFrameDocument(frame) {
+    try { return frame && (frame.contentDocument || frame.contentWindow && frame.contentWindow.document) || null; }
+    catch (_) { return null; }
+}
+
+function cxai_studyFrameSrc(frame) {
+    try {
+        if (!frame) return '';
+        var raw = frame.getAttribute && frame.getAttribute('src');
+        return raw === null || raw === '' ? '' : String(frame.src || raw || '');
+    } catch (_) { return ''; }
+}
+
+function cxai_isStudyPlaceholder(href) {
+    return !href || /^about:blank(?:[?#]|$)/i.test(href);
+}
+
+function cxai_studyCardsFrame(doc) {
+    if (!doc) return null;
+    try {
+        var named = doc.getElementById && doc.getElementById('iframe');
+        if (named && String(named.tagName).toUpperCase() === 'IFRAME' && named.isConnected !== false) return named;
+        var frames = doc.querySelectorAll ? Array.from(doc.querySelectorAll('iframe')) : [];
+        var cards = frames.filter(function (frame) {
+            var cardsPath = /\/knowledge\/cards(?:[?#/]|$)/i;
+            return frame.isConnected !== false && (cardsPath.test(cxai_studyFrameSrc(frame)) ||
+                cardsPath.test(cxai_studyDocumentHref(cxai_studyFrameDocument(frame))));
+        });
+        if (cards.length === 1) return cards[0];
+    } catch (_) {}
+    return null;
+}
+
+function cxai_captureStudyRoute(doc) {
+    var owner = doc || (typeof document === 'undefined' ? null : document), topDoc = owner;
+    try { if (typeof top !== 'undefined' && top.document) topDoc = top.document; } catch (_) {}
+    var frame = cxai_studyCardsFrame(topDoc);
+    if (!frame && owner && owner !== topDoc) {
+        try { frame = owner.defaultView && owner.defaultView.frameElement || null; } catch (_) {}
+    }
+    var cards = frame ? cxai_studyFrameDocument(frame) : owner;
+    return { owner: owner, ownerHref: cxai_studyDocumentHref(owner), topDoc: topDoc,
+        topHref: cxai_studyDocumentHref(topDoc), frame: frame, frameSrc: cxai_studyFrameSrc(frame),
+        cards: cards, cardsHref: cxai_studyDocumentHref(cards) };
+}
+
+function cxai_sameStudyRoute(first, second) {
+    return !!first && !!second && first.owner === second.owner && first.ownerHref === second.ownerHref &&
+        first.topDoc === second.topDoc && first.topHref === second.topHref && first.frame === second.frame &&
+        first.frameSrc === second.frameSrc && first.cards === second.cards && first.cardsHref === second.cardsHref &&
+        (!first.frame || first.frame.isConnected !== false);
+}
+
+function cxai_cardsReady(doc) {
+    return !!doc && doc.readyState === 'complete' && /\/knowledge\/cards(?:[?#/]|$)/i.test(cxai_studyDocumentHref(doc)) && !!doc.body;
+}
+
+function cxai_cardsRouteReady(route) {
+    if (!route || !cxai_cardsReady(route.cards)) return false;
+    if (!route.frame || !route.frameSrc) return true;
+    try {
+        var source = new URL(route.frameSrc, route.topHref || route.cardsHref);
+        var loaded = new URL(route.cardsHref);
+        if (!/\/knowledge\/cards(?:\/|$)/i.test(source.pathname)) return false;
+        return source.pathname === loaded.pathname && Array.from(source.searchParams).every(function (entry) {
+            return loaded.searchParams.getAll(entry[0]).indexOf(entry[1]) >= 0;
+        });
+    } catch (_) { return false; }
+}
+
+function cxai_readCardsParams(doc) {
+    if (!cxai_cardsReady(doc)) return null;
+    try {
+        var raw = cxai_getTaskParams(doc), params = raw && raw !== '$mArg' ? JSON.parse(raw) : null;
+        return params && Array.isArray(params.attachments) ? params : null;
+    } catch (_) { return null; }
+}
+
+function cxai_observeChapterCompletion(previous, route) {
+    if (!cxai_cardsRouteReady(route)) return null;
+    var doc = route && route.cards, data = cxai_readCardsParams(doc);
+    if (!data || data.attachments.some(function (task) { return !cxai_taskIsAlreadyComplete(task); })) return null;
+    try {
+        if (doc.querySelector('.ans-attach-ct:not(.ans-job-finished), .ans-job-ct:not(.ans-job-finished)')) return null;
+    } catch (_) { return null; }
+    var key;
+    try { key = JSON.stringify(data.attachments); } catch (_) { return null; }
+    var same = previous && previous.key === key && cxai_sameStudyRoute(previous.route, route);
+    return { route: route, key: key, count: same ? previous.count + 1 : 1 };
+}
+
+function cxai_cardsTaskInventory(attachments) {
+    return JSON.stringify(attachments.map(function (entry) {
+        return [cxai_taskModuleType(entry), cxai_taskIdentityValues(entry).sort()];
+    }));
+}
+
+function cxai_chapterCanNavigate(route, proof) {
+    if (!route || !cxai_sameStudyRoute(route, cxai_captureStudyRoute())) return false;
+    if (!proof) return true;
+    if (proof.kind === 'queue') {
+        var data = cxai_readCardsParams(route.cards);
+        return !!data && cxai_sameStudyRoute(_cxaiCardsQueueRoute, route) &&
+            _cxaiCardsQueueInventory === proof.inventory && !!cxai_mlist && !cxai_mlist.length &&
+            cxai_cardsTaskInventory(data.attachments) === proof.inventory;
+    }
+    var outcome = cxai_observeChapterCompletion(null, route);
+    return !!outcome && outcome.key === proof.key;
+}
+
+function cxai_getActiveTaskScope() {
+    return _cxaiActiveTaskScope && _cxaiActiveTaskScope.active() ? _cxaiActiveTaskScope : null;
+}
+
+function cxai_createTaskScope(task, dom) {
+    if (!cxai_mlist || cxai_mlist[0] !== task || cxai_isPaused()) {
+        return { task: task, active: function () { return false; } };
+    }
+    var node = dom && dom[0] || null;
+    var route = cxai_captureStudyRoute();
+    var frame = node && String(node.tagName).toUpperCase() === 'IFRAME' ? node : null;
+    var frameSrc = cxai_studyFrameSrc(frame), ownerDoc = node && node.ownerDocument;
+    var frameDoc = null, frameHref = '', cancelled = false, cleanups = new Set();
+    if (_cxaiActiveTaskScope) _cxaiActiveTaskScope.cancel('replaced');
+    var scope = { task: task, route: route, active: active, cancel: cancel, onCleanup: onCleanup,
+        timeout: timeout, interval: interval, listen: listen };
+    _cxaiActiveTaskScope = scope;
+
+    function current() {
+        if (cancelled || _cxaiActiveTaskScope !== scope || cxai_isPaused() ||
+            !cxai_mlist || cxai_mlist[0] !== task || !cxai_sameStudyRoute(route, cxai_captureStudyRoute()) ||
+            node && (node.isConnected === false || ownerDoc !== node.ownerDocument)) return false;
+        if (frame) {
+            var src = cxai_studyFrameSrc(frame);
+            if (src !== frameSrc) {
+                if (frameDoc || !cxai_isStudyPlaceholder(frameSrc) || cxai_isStudyPlaceholder(src)) return false;
+                // The first real src can be assigned after the attachment appears.
+                frameSrc = src;
+            }
+            var doc = cxai_studyFrameDocument(frame), href = cxai_studyDocumentHref(doc);
+            if (frameDoc && (frameDoc !== doc || frameHref !== href)) return false;
+            if (!frameDoc && doc && !cxai_isStudyPlaceholder(href)) {
+                frameDoc = doc;
+                frameHref = href;
+            }
+        }
+        return true;
+    }
+    function active() {
+        if (current()) return true;
+        cancel('obsolete');
+        return false;
+    }
+    function cancel(reason) {
+        if (cancelled) return;
+        cancelled = true;
+        scope.reason = reason;
+        if (_cxaiActiveTaskScope === scope) _cxaiActiveTaskScope = null;
+        cleanups.forEach(function (fn) { try { fn(); } catch (_) {} });
+        cleanups.clear();
+    }
+    function onCleanup(fn) {
+        if (cancelled) {
+            try { fn(); } catch (_) {}
+        } else cleanups.add(fn);
+        return function () { cleanups.delete(fn); };
+    }
+    function timeout(fn, ms) {
+        if (!active()) return;
+        var id = setTimeout(function () { stop(); if (active()) fn(); }, ms);
+        var stop = onCleanup(function () { clearTimeout(id); });
+        return id;
+    }
+    function interval(fn, ms) {
+        if (!active()) return function () {};
+        var id = setInterval(function () { if (active()) fn(); }, ms);
+        var remove = onCleanup(function () { clearInterval(id); });
+        return function () { clearInterval(id); remove(); };
+    }
+    function listen(target, type, fn) {
+        if (!active() || !target || typeof target.addEventListener !== 'function') return function () {};
+        var handler = function (event) { if (active()) fn.call(this, event); };
+        target.addEventListener(type, handler);
+        var remove = onCleanup(function () { target.removeEventListener(type, handler); });
+        return function () { target.removeEventListener(type, handler); remove(); };
+    }
+    // A pause in the top-level panel may come from a different script sandbox.
+    if (active()) {
+        var monitor = setInterval(active, 250);
+        onCleanup(function () { clearInterval(monitor); });
+    }
+    return scope;
+}
+
+function cxai_cancelStudyTaskLifecycle() {
+    _cxaiTaskNavigationEpoch++;
+    if (typeof _cxaiStudyChapterConfirmation !== 'undefined' && _cxaiStudyChapterConfirmation) _cxaiStudyChapterConfirmation.cancel();
+    if (_cxaiActiveTaskScope) _cxaiActiveTaskScope.cancel('stopped');
+    if (_cxaiTaskAdvanceTimer != null) clearTimeout(_cxaiTaskAdvanceTimer);
+    if (_cxaiStudyNavigationTimer != null) clearTimeout(_cxaiStudyNavigationTimer);
+    _cxaiTaskAdvanceTimer = _cxaiStudyNavigationTimer = null;
+    if (_cxaiStudyNavigationRequest && typeof _cxaiStudyNavigationRequest.cancel === 'function') _cxaiStudyNavigationRequest.cancel();
+    _cxaiStudyNavigationRequest = null;
+    _cxaiInitPending = false;
+}
+
+function cxai_scheduleTaskAdvance(route, nextTask) {
+    if (_cxaiTaskAdvanceTimer != null) return;
+    var epoch = _cxaiTaskNavigationEpoch;
+    _cxaiTaskAdvanceTimer = setTimeout(function () {
+        _cxaiTaskAdvanceTimer = null;
+        if (epoch !== _cxaiTaskNavigationEpoch || cxai_isPaused() || !cxai_sameStudyRoute(route, cxai_captureStudyRoute())) return;
+        if (!cxai_mlist || (cxai_mlist[0] || null) !== nextTask) return;
+        cxai_missonStart();
+    }, 5000);
+}
+
+function cxai_watchCardsChapter() {
+    var previous = cxai_captureStudyRoute(), wasPaused = cxai_isPaused(), waitForRoute = false;
+    setInterval(function () {
+        var route = cxai_captureStudyRoute(), paused = cxai_isPaused();
+        if (!cxai_sameStudyRoute(previous, route)) {
+            previous = route;
+            cxai_cancelStudyTaskLifecycle();
+            _cxaiCardsQueueRoute = null;
+            _cxaiCardsQueueInventory = null;
+            cxai_mlist = _domList = null;
+            waitForRoute = true;
+        }
+        if (!paused && (waitForRoute || wasPaused) && route.cards === document && cxai_cardsRouteReady(route)) {
+            waitForRoute = false;
+            if (_cxaiCardsQueueRoute && cxai_mlist && cxai_mlist.length) cxai_missonStart();
+            else cxai_startCardsPage();
+        }
+        if (paused && !wasPaused) cxai_cancelStudyTaskLifecycle();
+        wasPaused = paused;
+    }, 750);
+    if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('pagehide', cxai_cancelStudyTaskLifecycle);
+    }
+}
+
 function cxai_startCardsPage() {
-    if (_cxaiInitPending) return; // 已有初始化进行中，避免重复等待/重复启动
-    _cxaiInitPending = true;
-    var params = cxai_getTaskParams();
-    var parsedParams = null;
-    if (params && params !== '$mArg') {
-        try { parsedParams = $.parseJSON(params); } catch (e) { parsedParams = null; }
+    if (_cxaiInitPending || cxai_isPaused() || cxai_getActiveTaskScope() ||
+        _cxaiTaskAdvanceTimer != null || _cxaiStudyNavigationTimer != null || _cxaiStudyNavigationRequest) return;
+    var init = {}, startedAt = Date.now(), empty = null;
+    var startingRoute = cxai_captureStudyRoute();
+    _cxaiInitPending = init;
+    function clearInit() { if (_cxaiInitPending === init) _cxaiInitPending = false; }
+    function retryOrRetain(message) {
+        if (Date.now() - startedAt < 15000) setTimeout(startWhenReady, 500);
+        else { clearInit(); cxai_logger(message + '，已保留当前章节；请检查后重试', 'red'); }
     }
-    if (!parsedParams || !parsedParams['attachments'] || parsedParams['attachments'].length <= 0) {
-        _cxaiInitPending = false;
-        cxai_logger('无任务点可处理，即将跳转页面', 'red');
-        return cxai_toNext();
-    }
-    cxai_waitForJQueryElement('.wrap .ans-cc .ans-attach-ct').then(function () {
-        _cxaiInitPending = false;
-        try { top.checkJob ? top.checkJob = () => false : true; } catch (_) { /* 跨域降级 */ }
-        _domList = [];
-        cxai_mlist = parsedParams['attachments'];
-        _defaults = parsedParams['defaults'];
-        $.each($('.wrap .ans-cc .ans-attach-ct'), (i, t) => {
-            _domList.push($(t).find('iframe'));
+    function startWhenReady() {
+        if (_cxaiInitPending !== init) return;
+        var route = cxai_captureStudyRoute();
+        if (cxai_isPaused() || !cxai_sameStudyRoute(startingRoute, route)) { clearInit(); return; }
+        var parsedParams = route.cards === document && cxai_cardsRouteReady(route) && cxai_readCardsParams(document);
+        if (!parsedParams) { retryOrRetain('章节任务参数未加载或格式异常'); return; }
+        if (!parsedParams.attachments.length) {
+            empty = cxai_observeChapterCompletion(empty, route);
+            if (!empty || empty.count < 3) { retryOrRetain('无法确认章节为空'); return; }
+            clearInit();
+            _cxaiCardsQueueRoute = route;
+            _cxaiCardsQueueInventory = cxai_cardsTaskInventory(parsedParams.attachments);
+            cxai_mlist = [];
+            _domList = [];
+            cxai_logger('已确认本页无任务，准备切换页面', 'blue');
+            cxai_toNext(route, { kind: 'empty', key: empty.key });
+            return;
+        }
+        empty = null;
+        var records = cxai_collectTaskFrameRecords();
+        var inlineNodes = Array.prototype.slice.call(document.querySelectorAll('.knowledge-graph, .knowledge-graph-content, [data-module="knowledgeGraph"], [data-module="knowledge_graph"]'));
+        var inlineRoots = inlineNodes.filter(function (node) { return !inlineNodes.some(function (other) { return other !== node && other.contains(node); }); });
+        var inlineTaskCount = parsedParams.attachments.filter(function (task) { var type = cxai_taskModuleType(task); return type === 'knowledgeGraph' || type === 'knowledge_graph'; }).length;
+        var mapping = cxai_matchTaskFrames(parsedParams.attachments, records);
+        var hasUnresolved = mapping.some(function (entry) {
+            var type = cxai_taskModuleType(entry.task);
+            if (type === 'workid' && localStorage.getItem('cxaiSetting.searchEnabled') === 'false') return false;
+            if (entry.record || cxai_taskIsAlreadyComplete(entry.task)) return false;
+            if (type === 'knowledgeGraph' || type === 'knowledge_graph') return inlineRoots.length !== 1 || inlineTaskCount !== 1;
+            return ['insertimage', 'insertanswerquestion', 'insertshare', 'insertquestion', 'insertdiscuss', 'insertsubject'].indexOf(type) < 0;
+        });
+        if (hasUnresolved && Date.now() - startedAt < 15000) { setTimeout(startWhenReady, 500); return; }
+        clearInit();
+        _cxaiCardsQueueRoute = route;
+        _cxaiCardsQueueInventory = cxai_cardsTaskInventory(parsedParams.attachments);
+        cxai_mlist = parsedParams.attachments.slice();
+        _defaults = parsedParams.defaults || {};
+        _domList = mapping.map(function (entry) {
+            var node = entry.record ? $(entry.record.frame) : $();
+            if (!entry.record) {
+                var type = cxai_taskModuleType(entry.task);
+                node._cxaiTaskMissing = true;
+                node._cxaiTaskCompleted = cxai_taskIsAlreadyComplete(entry.task);
+                if ((type === 'knowledgeGraph' || type === 'knowledge_graph') && inlineRoots.length === 1 && inlineTaskCount === 1) {
+                    node = $(inlineRoots[0]); node._cxaiInlineKnowledgeGraph = true;
+                }
+            }
+            return node;
         });
         cxai_missonStart();
-    }).catch(function (e) {
-        _cxaiInitPending = false;
-        cxai_logger('等待题目容器超时，未找到 .wrap .ans-cc .ans-attach-ct：' + (e && e.message), 'error');
-    });
+    }
+    startWhenReady();
 }
 
 if (_l.pathname.includes('/mycourse/studentstudy')) {
@@ -2170,71 +2556,21 @@ if (_l.pathname.includes('/mycourse/studentstudy')) {
     cxai_setupAntiSleep()
     cxai_setupAutoRefresh()
 
-    // 自动开始：尝试点击第一个未完成的章节（如果当前没有打开章节）
+    // Wait for a stable, still-empty course shell rather than racing an iframe load.
+    var _cxaiInitialStudyRoute = cxai_captureStudyRoute();
     setTimeout(function () {
-        var hasIframe = false;
-        try {
-            for (var i = 0; i < window.frames.length; i++) {
-                var f = window.frames[i];
-                var doc = null;
-                try { doc = f.document || f.contentDocument; } catch (_) {}
-                if (doc && doc.querySelector('.ans-attach-ct, .ans-job-ct, .chapter-item')) {
-                    hasIframe = true; break;
-                }
-            }
-        } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
-        if (!hasIframe) {
-            var clicked = cxai_clickFirstUnfinishedChapter();
-            if (clicked) {
-                cxai_logger('已自动打开第一个未完成章节', 'green');
-            }
-            // 静默跳过：页面可能正在加载，或用户已手动进入章节，无需刷屏警告
-        }
+        var route = cxai_captureStudyRoute();
+        if (!cxai_isStudyNavigationEnabled() || cxai_isPaused() || !cxai_sameStudyRoute(_cxaiInitialStudyRoute, route) ||
+            route.frameSrc && !/^about:blank(?:[?#]|$)/i.test(route.frameSrc) ||
+            route.cards && route.cards !== document && !/^about:blank(?:[?#]|$)/i.test(route.cardsHref)) return;
+        if (cxai_clickFirstUnfinishedChapter()) cxai_logger('已自动打开第一个未完成章节', 'green');
     }, 2000);
-
-    // 用计数器 + URL 跟踪做二次确认后自动跳转下一章节（）
-    var _cxaiBlankSectionChecks = 0;
-    var _cxaiLastBlankSectionUrl = '';
-    var _cxaiBlankSkipping = false;
-    setInterval(function () {
-        if (localStorage.getItem('cxaiSetting._cxaiPaused') === 'true') return;
-        var cardsDoc = null;
-        try {
-            for (var i = 0; i < window.frames.length; i++) {
-                var f = window.frames[i];
-                var doc = null;
-                try { doc = f.document || f.contentDocument; } catch (_) {}
-                if (doc && doc.querySelector('.ans-attach-ct, .ans-job-ct, .chapter-item')) {
-                    cardsDoc = doc; break;
-                }
-            }
-        } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
-        if (!cardsDoc) {
-            // 没有检测到已打开的章节页面，静默跳过（避免刷屏）
-            return;
-        }
-        var unfinished = cardsDoc.querySelectorAll('.ans-attach-ct:not(.ans-job-finished), .ans-job-ct:not(.ans-job-finished)');
-        if (unfinished.length > 0) {
-            _cxaiBlankSectionChecks = 0;
-            _cxaiLastBlankSectionUrl = '';
-            return;
-        }
-        var currentUrl = '';
-        try { currentUrl = window.location.href; } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
-        if (currentUrl === _cxaiLastBlankSectionUrl && _cxaiBlankSkipping) return;
-        _cxaiBlankSectionChecks++;
-        _cxaiLastBlankSectionUrl = currentUrl;
-        if (_cxaiBlankSectionChecks >= 3) {
-            _cxaiBlankSkipping = true;
-            cxai_logger('章节任务均已完成，准备跳转下一章节', 'green');
-            setTimeout(function () { cxai_toNext(); }, 2000);
-            setTimeout(function () { _cxaiBlankSkipping = false; }, 5000);
-        }
-    }, 5000);
+    // The cards script owns empty-chapter detection and navigation; the shell must not race its queue.
 
 } else if (_l.pathname.includes('/knowledge/cards')) {
     cxai_setupAntiSleep();
     try { cxai_showBox() } catch(e) { console.warn('[AI智脑Pro] cxai_showBox 异常:', e.message) }
+    cxai_watchCardsChapter();
     cxai_startCardsPage();
 } else if (_l.pathname.includes('/exam/test/reVersionTestStartNew')) {
     try { cxai_showBox() } catch(e) { console.warn('[AI智脑Pro] cxai_showBox 异常:', e.message) }
@@ -2283,6 +2619,367 @@ if (_l.pathname.includes('/mycourse/studentstudy')) {
 // 统一多选点击：取消非目标 → 选中目标 → 验证 + 补选
 // optionsElems: jQuery选项元素数组, indices: 要点击的索引数组
 // clickFn(idx): 点击函数, verifyFn(idx): 验证是否已选中的函数
+function cxai_advancedRoot(item) {
+    return item && item.nodeType === 1 ? item : item && item[0];
+}
+
+
+function cxai_readQuestionTypeLabel(value) {
+    var names = {
+        单选题: 0, 单项选择题: 0, 单选: 0, 选择题: 0,
+        多选题: 1, 多项选择题: 1, 多选: 1, 填空题: 2, 填空: 2,
+        判断题: 3, 是非题: 3, 判断: 3,
+        简答题: 4, 简答: 4, 问答题: 4, 名词解释: 4, 论述题: 4, 论述: 4,
+        计算题: 4, 计算: 4, 分录题: 4, 资料题: 4, 作图题: 4, 其他: 4, 其它: 4,
+        阅读理解: 4, 阅读: 4, 阅读题: 4, 理解题: 4, 完形填空: 4, 完形: 4, 综合题: 4, 材料题: 4,
+        写作题: 5, 写作: 5, 翻译题: 6, 翻译: 6,
+        连线题: 11, 匹配题: 11, 排序题: 13, 编程题: 17, 程序设计题: 17, 代码题: 17,
+        共用选项题: 20, 共用选项: 20, 选词填空: 24, 选词填空题: 24
+    };
+    var text = String(value == null ? '' : value).replace(/\u00a0/g, ' ').trim();
+    if (Object.prototype.hasOwnProperty.call(names, text)) return { type: names[text], typeName: text };
+    text = text.replace(/^\d+\s*[.．、]\s*/, '');
+    var label = text.match(/^[\[【（(]\s*([^\]】）)]+)[\]】）)]/);
+    if (!label) return null;
+    var name = label[1].split(/[,，]/)[0].trim();
+    return Object.prototype.hasOwnProperty.call(names, name) ? { type: names[name], typeName: name } : null;
+}
+
+function cxai_advancedQuestionId(root) {
+    var field = root.querySelector('input[name="questionId"], input.questionId, .questionId');
+    var value = String(field && field.value || root.getAttribute('data-question-id') || root.getAttribute('data-questionid') || '').trim();
+    if (/^\d+$/.test(value)) return value;
+    var wrap = root.querySelector('.fillBlanksChoose[data], .line_answer[data], .orderSelect[data]');
+    value = String(wrap && wrap.getAttribute('data') || '').trim();
+    if (/^\d+$/.test(value)) return value;
+    value = String(root.getAttribute('data') || '').trim();
+    var isChapterType = root.matches && root.matches('.TiMu') && Number(value) <= 30;
+    if (/^\d+$/.test(value) && !isChapterType) return value;
+    var suffix = String(root.getAttribute('id') || '').match(/(?:sigleQuestionDiv_|question|timu)[_-]?(\d+)$/i);
+    return suffix ? suffix[1] : '';
+}
+
+function cxai_detectAdvancedType(item, meta) {
+    var root = cxai_advancedRoot(item);
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    function own(selector) {
+        return Array.from(root.querySelectorAll(selector)).filter(function (node) {
+            var parent = node.closest && node.closest('.reading_answer, .filling_answer, .reader_answer, .readCompreHensionItem, [class*="clozeTextItem"]');
+            return !parent || parent === root || !root.contains(parent);
+        });
+    }
+    var codes = [11, 13, 17, 20, 24], raw = [];
+    ['qtype', 'data-qtype', 'answertype'].forEach(function (key) { raw.push(root.getAttribute(key)); });
+    if (root.matches && root.matches('.TiMu')) {
+        var chapterType = String(root.getAttribute('data') || '').trim();
+        if (/^\d+$/.test(chapterType) && Number(chapterType) <= 30) raw.push(chapterType);
+    }
+    own('input[name^="answertype"], input[id^="answertype"], input[name^="type"], input[name="readCompreHension-childType"]').forEach(function (node) {
+        if (/^(?:answertype\d*|type\d+|readCompreHension-childType)$/i.test(node.name || node.id || '')) raw.push(node.value);
+    });
+    var qid = cxai_advancedQuestionId(root);
+    if (/^\d+$/.test(qid) && root.ownerDocument) {
+        ['answertype' + qid, 'type' + qid].forEach(function (key) {
+            var fields = root.ownerDocument.getElementsByName ? root.ownerDocument.getElementsByName(key) : [];
+            Array.from(fields).forEach(function (field) { raw.push(field.value); });
+            var byId = root.ownerDocument.getElementById && root.ownerDocument.getElementById(key);
+            if (byId) raw.push(byId.value);
+        });
+    }
+    var code = raw.map(function (v) { return /^\d+$/.test(String(v == null ? '' : v).trim()) ? Number(v) : NaN; }).find(function (v) { return Number.isFinite(v); });
+    if (code !== undefined) return codes.indexOf(code) === -1 ? null : code;
+    var labels = [meta && meta.typeName, root.getAttribute('typename')];
+    own('.read_type, .colorShallow, .Py-m1-title, .newZy_TItle, .Zy_TItle').forEach(function (label) { labels.push(label.textContent); });
+    for (var i = 0; i < labels.length; i++) {
+        var parsed = cxai_readQuestionTypeLabel(labels[i]);
+        if (parsed) return codes.indexOf(parsed.type) === -1 ? null : parsed.type;
+    }
+    if (own('.fillBlanksChoose').length) return 24;
+    if (own('.bTypeWrap').length) return 20;
+    if (own('.CodeMirror, .ace_editor, .monaco-editor').length) return 17;
+    return null;
+}
+
+function cxai_parseAdvancedSequence(answer, count) {
+    var text = String(answer == null ? '' : answer).trim();
+    var parts;
+    if (/^```(?:json)?\s*[\r\n]/i.test(text)) text = text.replace(/^```(?:json)?\s*[\r\n]/i, '').replace(/\s*```$/, '').trim();
+    if (/^\[/.test(text)) {
+        try {
+            var parsed = JSON.parse(text);
+            if (Array.isArray(parsed) && parsed.every(function (v) { return typeof v === 'string' || typeof v === 'number' && isFinite(v); })) parts = parsed.map(String);
+        } catch (_) {}
+    }
+    if (!parts) {
+        if (count === 1) parts = [text];
+        else if (/[|¦#\r\n]/.test(text)) parts = text.split(/[|¦#]|\r?\n/);
+        else if (/^[A-Za-z0-9]+(?:\s*[,，、;；]\s*[A-Za-z0-9]+)+$/.test(text)) parts = text.split(/\s*[,，、;；]\s*/);
+        else if (/^[A-Z]+$/.test(text) && text.length === count) parts = text.split('');
+    }
+    if (!parts || parts.length !== count) throw new Error('高级题型答案数量与控件数量不一致');
+    parts = parts.map(function (part) { return String(part).trim(); });
+    if (parts.some(function (part) { return !part; })) throw new Error('高级题型存在空答案');
+    return parts;
+}
+
+function cxai_advancedResolveChoice(choices, answer) {
+    var value = String(answer == null ? '' : answer).trim();
+    var byKey = choices.filter(function (choice) { return choice.key.toUpperCase() === value.toUpperCase(); });
+    if (byKey.length === 1) return byKey[0];
+    var byText = choices.filter(function (choice) { return choice.text === value; });
+    if (byText.length === 1) return byText[0];
+    throw new Error('高级题型答案不能唯一匹配备选项');
+}
+
+function cxai_advancedSequencePlan(rows, parts, preserveExisting, unique) {
+    if (parts.length !== rows.length) throw new Error('高级题型答案数量不完整');
+    var result = rows.map(function (row, index) {
+        var answer = preserveExisting && row.read() ? row.read() : parts[index];
+        return cxai_advancedResolveChoice(row.choices, answer);
+    });
+    if (unique && new Set(result.map(function (choice) { return choice.key; })).size !== result.length) throw new Error('排序答案出现重复选项');
+    return result;
+}
+
+function cxai_advancedEmit(node) {
+    var win = node.ownerDocument && node.ownerDocument.defaultView;
+    if (!win || !win.Event || !node.dispatchEvent) return;
+    node.dispatchEvent(new win.Event('input', { bubbles: true }));
+    node.dispatchEvent(new win.Event('change', { bubbles: true }));
+}
+
+function cxai_advancedWaitFor(test, message, timeout) {
+    return new Promise(function (resolve, reject) {
+        var end = Date.now() + (timeout || 2000);
+        function check() {
+            try { if (test()) return resolve(true); } catch (_) {}
+            if (Date.now() >= end) return reject(new Error(message));
+            setTimeout(check, 50);
+        }
+        check();
+    });
+}
+
+function cxai_advancedUnpaused(root) {
+    return new Promise(function (resolve, reject) {
+        function check() {
+            if (root.isConnected === false) return reject(new Error('题目页面已切换，已取消旧题写入'));
+            if (typeof cxai_isPaused === 'function' && cxai_isPaused()) return setTimeout(check, 300);
+            resolve();
+        }
+        check();
+    });
+}
+
+function cxai_getTextEditorAdapters(item) {
+    var root = cxai_advancedRoot(item);
+    if (!root) return [];
+    var win = root.ownerDocument.defaultView, adapters = [];
+    function addWidget(node, editor, save, isReadOnly) {
+        if (!editor || typeof editor.getValue !== 'function' || typeof editor.setValue !== 'function' || isReadOnly) return;
+        adapters.push({
+            node: node,
+            get: function () { return String(editor.getValue()); },
+            set: async function (value) { editor.setValue(value); if (save) save(); return String(editor.getValue()) === value; }
+        });
+    }
+    Array.from(root.querySelectorAll('.CodeMirror, .ace_editor, .monaco-editor')).forEach(function (node) {
+        try {
+            if (node.CodeMirror) {
+                var cm = node.CodeMirror;
+                addWidget(node, cm, function () { if (cm.save) cm.save(); }, cm.getOption && cm.getOption('readOnly'));
+            } else if (node.classList.contains('ace_editor') && win.ace && typeof win.ace.edit === 'function') {
+                var ace = win.ace.edit(node);
+                addWidget(node, ace, null, ace.getReadOnly && ace.getReadOnly());
+            } else if (node.classList.contains('monaco-editor') && win.monaco && win.monaco.editor && typeof win.monaco.editor.getEditors === 'function') {
+                var editor = win.monaco.editor.getEditors().find(function (candidate) { return candidate.getDomNode() === node; });
+                addWidget(node, editor, null, editor && editor.getRawOptions && editor.getRawOptions().readOnly);
+            }
+        } catch (_) {}
+    });
+    if (adapters.length) return adapters;
+    Array.from(root.querySelectorAll('textarea')).filter(function (node) {
+        return !node.disabled && !node.readOnly && !node.closest('.CodeMirror, .ace_editor, .monaco-editor');
+    }).forEach(function (node) {
+        var ue = null, instances = win.UE && win.UE.instants || {};
+        var identifiers = [node.id, node.name, node.id && 'ananas-editor-' + node.id].filter(Boolean);
+        Object.keys(instances).some(function (key) {
+            var candidate = instances[key];
+            if (candidate && (candidate.textarea === node || identifiers.indexOf(key) !== -1 || identifiers.indexOf(candidate.key) !== -1 || identifiers.indexOf(candidate.id) !== -1)) { ue = candidate; return true; }
+            return false;
+        });
+        if (!ue && win.UE && typeof win.UE.getEditor === 'function' && /^answerEditor/.test(node.name || '')) {
+            try { ue = win.UE.getEditor(node.name); } catch (_) {}
+        }
+        adapters.push({
+            node: node,
+            get: function () { return String(ue && ue.getContentTxt ? ue.getContentTxt() : node.value || ''); },
+            set: async function (value) {
+                if (ue) {
+                    if (ue.isReady === false && typeof ue.ready === 'function') {
+                        await new Promise(function (resolve, reject) {
+                            var timer = setTimeout(function () { reject(new Error('UEditor 初始化超时')); }, 10000);
+                            ue.ready(function () { clearTimeout(timer); resolve(); });
+                        });
+                    }
+                    var escaped = value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                    ue.setContent('<p style="white-space:pre-wrap">' + escaped.replace(/\r?\n/g, '<br>') + '</p>');
+                }
+                var descriptor = win.HTMLTextAreaElement && Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value');
+                if (descriptor && descriptor.set) descriptor.set.call(node, value); else node.value = value;
+                cxai_advancedEmit(node);
+                var actual = String(ue && ue.getContentTxt ? ue.getContentTxt() : node.value);
+                return actual.replace(/\r\n/g, '\n').trimEnd() === value.replace(/\r\n/g, '\n').trimEnd();
+            }
+        });
+    });
+    if (!adapters.length) {
+        Array.from(root.querySelectorAll('[contenteditable="true"][role="textbox"], .answer [contenteditable="true"], .stem_answer [contenteditable="true"]')).forEach(function (node) {
+            adapters.push({ node: node, get: function () { return node.textContent; }, set: async function (value) { node.textContent = value; cxai_advancedEmit(node); return node.textContent === value; } });
+        });
+    }
+    return adapters;
+}
+
+function cxai_advancedQuestionText(root, meta) {
+    if (meta && meta.question) return String(meta.question);
+    var heading = root.querySelector('.fontLabel, h3.mark_name, .Zy_TItle > div, .Py-m1-title, .reader_answer_tit, .mark_name');
+    return String(heading ? heading.textContent : root.textContent || '').trim();
+}
+
+function cxai_advancedSelected(node) {
+    return !!node && (node.getAttribute('aria-checked') === 'true' || /(?:^|\s)(?:check_answer(?:_dx)?|selected|active)(?:\s|$)/.test(node.className || ''));
+}
+
+function cxai_advancedRows(root, type) {
+    if (type === 20) {
+        var shared = [];
+        Array.from(root.querySelectorAll('.bTypeWrap > .stem_answer > .clearfix')).forEach(function (node) {
+            var label = node.querySelector('span'), body = node.querySelector('div');
+            var key = label ? label.textContent.replace(/[、.．\s]+/g, '') : '';
+            if (key) shared.push({ key: key, text: String(body ? body.textContent : '').trim() });
+        });
+        return Array.from(root.querySelectorAll('.bTypeWrap .B-answer-ct')).map(function (row) {
+            var choices = Array.from(row.querySelectorAll('.B-answerCon span[data]')).map(function (node) {
+                var key = String(node.getAttribute('data') || '').trim();
+                var option = shared.find(function (candidate) { return candidate.key === key; });
+                return { key: key, text: String(option ? option.text : node.textContent || '').trim(), node: node };
+            }).filter(function (choice) { return choice.key; });
+            return { choices: choices, read: function () { var selected = choices.filter(function (choice) { return cxai_advancedSelected(choice.node); }); return selected.length === 1 ? selected[0].key : ''; }, write: function (choice) { if (!cxai_advancedSelected(choice.node)) choice.node.click(); } };
+        });
+    }
+    if (type === 24) {
+        var wordChoices = Array.from(root.querySelectorAll('.fillBlanksChoose .blanksBox span[data-choose-name]')).map(function (node) {
+            var body = node.cloneNode(true); Array.from(body.querySelectorAll('i')).forEach(function (icon) { icon.remove(); });
+            return { key: String(node.getAttribute('data-choose-name') || '').trim(), text: body.textContent.trim() };
+        }).filter(function (choice) { return choice.key; });
+        return Array.from(root.querySelectorAll('.fillBlanksChoose .textTarget')).map(function (node) {
+            return { choices: wordChoices, read: function () { return String(node.getAttribute('data-choose-name') || '').trim(); }, write: function (choice) { node.textContent = choice.text; node.setAttribute('data-choose-name', choice.key); node.setAttribute('draggable', 'true'); } };
+        });
+    }
+    var boxes = Array.from(root.querySelectorAll('.line_answer select, .sort_answer select, .sortQuesSelect select, .line_answer_ct select, .orderSelect select'));
+    if (!boxes.length) boxes = Array.from(root.querySelectorAll('.line_answer_ct .selectBox, .orderSelect .selectBox, .order_box, .thirdUlList .dept_select'));
+    boxes = boxes.filter(function (node, index, all) { return !all.some(function (other) { return other !== node && node.contains(other); }); });
+    return boxes.map(function (box) {
+        var native = box.tagName === 'SELECT';
+        var choices = Array.from(box.querySelectorAll(native ? 'option[value]' : 'li[data]')).filter(function (node) { return !node.disabled; }).map(function (node) {
+            return { key: String(native ? node.value : node.getAttribute('data') || '').trim(), text: String(node.textContent || '').trim(), node: node };
+        }).filter(function (choice) { return choice.key && choice.key !== '-'; });
+        return {
+            choices: choices,
+            read: function () { if (native) return String(box.value || '').replace(/^-$|^$/, ''); var selected = box.querySelector('p span[value]'); return selected ? String(selected.getAttribute('value') || '').replace(/^-$|^$/, '') : ''; },
+            write: function (choice) { if (native) { box.value = choice.key; cxai_advancedEmit(box); } else { (choice.node.querySelector('a') || choice.node).click(); } }
+        };
+    });
+}
+
+async function cxai_answerAdvancedQuestion(root, type, meta) {
+    var names = { 11: '连线题', 13: '排序题', 17: '编程题', 20: '共用选项题', 24: '选词填空' };
+    var question = cxai_advancedQuestionText(root, meta);
+    var pageItems = String(root.innerText || root.textContent || '').trim();
+    if (type !== 17 && pageItems && pageItems !== question) question += '\n页面项目与分组内容：\n' + pageItems;
+    if (!question) throw new Error('未找到高级题型题干');
+    if (type === 17) {
+        var editors = cxai_getTextEditorAdapters(root);
+        if (editors.length !== 1) throw new Error('未找到唯一可写入的编程编辑器，请手动检查');
+        if (!cxai_isRedoMode() && String(editors[0].get()).trim()) return true;
+        var code = await cxai_getAnswer(4, cxai_buildPrompt({ type: names[type], question: question, answer_format: '只返回符合题目要求的完整代码，不要Markdown围栏或解释；保留全部缩进、空行和换行。', preserveWhitespace: true }));
+        code = String(code == null ? '' : code).replace(/^\s*```[^\r\n]*\r?\n/, '').replace(/\r?\n```\s*$/, '');
+        if (!code.trim()) throw new Error('编程题没有返回代码');
+        if (localStorage.getItem('cxaiSetting.goodStudent') === 'true') {
+            if (typeof cxai_markQuestionFailed === 'function') cxai_markQuestionFailed();
+            cxai_logger('编程题答案（仅展示，等待手动填写）：\n' + code, 'blue');
+            return { manual: true };
+        }
+        await cxai_advancedUnpaused(root);
+        try {
+            if (!await editors[0].set(code)) throw new Error('编程答案写入校验失败');
+        } catch (error) {
+            throw typeof cxai_unverifiedAnswerWrite === 'function' ? cxai_unverifiedAnswerWrite(error) : error;
+        }
+        return true;
+    }
+    var rows = cxai_advancedRows(root, type);
+    if (!rows.length || rows.some(function (row) { return !row.choices.length; })) throw new Error('未找到完整的高级题型答题控件，请手动检查');
+    var preserve = !cxai_isRedoMode();
+    if (preserve && rows.every(function (row) { return !!row.read(); })) return true;
+    var win = root.ownerDocument.defaultView;
+    var qid = cxai_advancedQuestionId(root);
+    if (type === 24 && (!qid || typeof win.getFillinBlanksDataForQuestion !== 'function')) throw new Error('缺少选词填空保存接口，已保留当前答案');
+    if (type === 11 && typeof win.setConnLineAnswer === 'function' && win.setConnLineAnswer.length > 0 && !qid) throw new Error('未找到连线题保存编号，已保留当前答案');
+    if (type === 13 && typeof win.setSortQuesAnswer !== 'function' && typeof win.setSortAnswer === 'function' && !qid) throw new Error('未找到排序题保存编号，已保留当前答案');
+    var options = rows.map(function (row, index) { return '第' + (index + 1) + '个位置: ' + row.choices.map(function (choice) { return choice.key + '=' + choice.text; }).join('; '); });
+    var answer = await cxai_getAnswer(4, cxai_buildPrompt({ type: names[type], question: question, options: options, answer_format: '按页面项目顺序返回恰好' + rows.length + '个备选项值，使用JSON字符串数组，例如["A","B"]。只返回数组；不得重复排序选项，不要解释。' }));
+    var parts = cxai_parseAdvancedSequence(answer, rows.length);
+    var plan = cxai_advancedSequencePlan(rows, parts, preserve, type === 13);
+    if (localStorage.getItem('cxaiSetting.goodStudent') === 'true') {
+        if (typeof cxai_markQuestionFailed === 'function') cxai_markQuestionFailed();
+        cxai_logger('高级题型答案（仅展示，等待手动填写）：' + JSON.stringify(plan.map(function (choice) { return choice.key; })), 'blue');
+        return { manual: true };
+    }
+    await cxai_advancedUnpaused(root);
+    try {
+        for (var i = 0; i < rows.length; i++) {
+            if (preserve && rows[i].read()) continue;
+            rows[i].write(plan[i]);
+            await cxai_advancedWaitFor(function (row, key) { return function () { return row.read().toUpperCase() === key.toUpperCase(); }; }(rows[i], plan[i].key), '高级题型选项写入后未通过校验');
+        }
+        if (rows.some(function (row, index) { return row.read().toUpperCase() !== plan[index].key.toUpperCase(); })) {
+            throw new Error('高级题型控件的最终状态未能确认');
+        }
+    } catch (error) {
+        throw typeof cxai_unverifiedAnswerWrite === 'function' ? cxai_unverifiedAnswerWrite(error) : error;
+    }
+    if (type === 24) win.getFillinBlanksDataForQuestion(qid);
+    else if (type === 11 && typeof win.setConnLineAnswer === 'function') { if (win.setConnLineAnswer.length) win.setConnLineAnswer(qid); else win.setConnLineAnswer(); }
+    else if (type === 13 && typeof win.setSortQuesAnswer === 'function') win.setSortQuesAnswer();
+    else if (type === 13 && typeof win.setSortAnswer === 'function') win.setSortAnswer(qid);
+    return true;
+}
+
+function cxai_handleAdvancedQuestion(item, meta, onDone) {
+    var root = cxai_advancedRoot(item), type = cxai_detectAdvancedType(item, meta);
+    if (type === null) return false;
+    if (root._cxaiAdvancedPending) return true;
+    root._cxaiAdvancedPending = true;
+    cxai_trackQuestion({ index: meta && meta.index != null ? meta.index : null, total: meta && meta.total || null, typeName: ({ 11: '连线题', 13: '排序题', 17: '编程题', 20: '共用选项题', 24: '选词填空' })[type], questionText: cxai_advancedQuestionText(root, meta) }, root);
+    Promise.resolve().then(function () { return cxai_answerAdvancedQuestion(root, type, meta || {}); }).then(function (result) {
+        root._cxaiAdvancedPending = false;
+        if (!result || !result.manual) {
+            if (typeof cxai_answerStage === 'function') cxai_answerStage('verified', '高级题型控件已核对');
+            cxai_logger('高级题型答案已处理并校验', 'green');
+        }
+        if (typeof onDone === 'function') onDone(!(result && result.manual));
+    }, function (error) {
+        root._cxaiAdvancedPending = false;
+        if (typeof cxai_markQuestionFailed === 'function') cxai_markQuestionFailed(error && error.message || '高级题型处理失败，请手动检查', error);
+        else cxai_logger(error && error.message || '高级题型处理失败，请手动检查', 'red');
+        if (typeof onDone === 'function') onDone(false);
+    });
+    return true;
+}
+
+
 function cxaiClickOptions(optionsElems, indices, clickFn, verifyFn) {
     if (!indices || indices.length === 0) return;
     var CLICK_INTERVAL = 600; // 每个选项间隔600ms
@@ -2330,18 +3027,92 @@ function cxaiClickOptions(optionsElems, indices, clickFn, verifyFn) {
 }
 
 
+// 选择题只接受完整的答案格式；不再从任意英文单词中提取字母。
+function cxai_choiceBody(answer) {
+    var text = String(answer == null ? '' : answer).trim().replace(/[\uFF01-\uFF5E]/g, function (letter) { return String.fromCharCode(letter.charCodeAt(0) - 65248); });
+    var conclusion = text.match(/(?:最终答案|正确答案|参考答案|答案|结论|answer)\s*(?:是|为|[:：])+\s*([^\r\n]+)\s*$/i);
+    return conclusion ? conclusion[1].trim() : text;
+}
+
+function cxai_choiceText(text, preserveCase) {
+    var value = String(text == null ? '' : text)
+        .replace(/[\uFF01-\uFF5E]/g, function (letter) { return String.fromCharCode(letter.charCodeAt(0) - 65248); })
+        .replace(/^\s*[A-Z]\s*[.、．:：)）]\s*/, '')
+        .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+        .replace(/[\s\u3000\u200b-\u200d\ufeff]/g, '');
+    // 小数点、比较符和程序符号有语义，不应当作排版标点删除。
+    return preserveCase === true ? value : value.toLowerCase();
+}
+
+function cxai_choiceIsExplanation(text) {
+    return /正确|错误|不对|不是|不能|不应|不选|排除|因为|因此|所以|解析|分析|理由|because|\b(?:false|true|wrong|correct|incorrect)\b/i.test(text);
+}
+
+function cxai_choiceParts(answer) {
+    var body = cxai_choiceBody(answer);
+    if (!body) return [];
+    if (/^\[/.test(body)) {
+        try {
+            var parsed = JSON.parse(body);
+            if (!Array.isArray(parsed) || !parsed.length || parsed.some(function (part) {
+                return typeof part !== 'string' && typeof part !== 'number';
+            })) return [];
+            return parsed.map(function (part) { return String(part).trim(); });
+        } catch (_) { return []; }
+    }
+    var separator = /[|｜¦#]/.test(body) ? /[|｜¦#]/ : /\r?\n/.test(body) ? /\r?\n/ : /[;；]/.test(body) ? /[;；]/ : /[,，、]/;
+    return body.split(separator).map(function (part) { return part.trim(); });
+}
+
+function cxai_choiceFuzzyIndex(options, answer) {
+    if (!cxai_isFuzzyMatchEnabled() || cxai_choiceIsExplanation(answer)) return -1;
+    var normalized = cxai_normalizeAnswer(answer);
+    // 简短答案、纯英文标识符、数字和公式不做猜测式匹配。
+    if (!normalized || normalized.length < 4 || !/[\u3400-\u9fff]/.test(normalized) || /[0-9<>=≤≥≠±×÷+*/%^#._\-]/.test(normalized)) return -1;
+    var best = -1, bestScore = 0, nextScore = 0;
+    var negative = /不|未|无|非|否|禁止/.test(normalized);
+    var suffix = normalized.match(/(方式|方法|技术|协议|机制)$/);
+    for (var i = 0; i < options.length; i++) {
+        var candidate = cxai_normalizeAnswer(options[i]);
+        if (/[0-9<>=≤≥≠±×÷+*/%^#._\-]/.test(candidate) || negative !== /不|未|无|非|否|禁止/.test(candidate)) continue;
+        var candidateSuffix = candidate.match(/(方式|方法|技术|协议|机制)$/);
+        if (suffix && candidateSuffix && suffix[1] !== candidateSuffix[1]) continue;
+        var score = cxai_stringSimilarity(candidate, normalized);
+        if (score > bestScore) { nextScore = bestScore; bestScore = score; best = i; }
+        else if (score > nextScore) nextScore = score;
+    }
+    return bestScore >= 0.8 && bestScore - nextScore >= 0.12 ? best : -1;
+}
+
 function cxaiExtractLetterIndices(answerStr, optionCount) {
-    if (!answerStr) return null;
-    var letters = answerStr.toUpperCase().match(/[A-Z]/g);
-    if (!letters || letters.length === 0) return null;
-    var indices = [];
-    for (var i = 0; i < letters.length; i++) {
-        var idx = letters[i].charCodeAt(0) - 65; // A=0, B=1, ...
-        if (idx >= 0 && idx < (optionCount || 26)) {
-            if (indices.indexOf(idx) === -1) indices.push(idx);
+    var text = String(answerStr == null ? '' : answerStr).trim().replace(/[\uFF01-\uFF5E]/g, function (letter) { return String.fromCharCode(letter.charCodeAt(0) - 65248); });
+    if (!text) return null;
+    var letters;
+    if (/^\[/.test(text)) {
+        try {
+            letters = JSON.parse(text);
+            if (!Array.isArray(letters) || !letters.length || letters.some(function (letter) {
+                return typeof letter !== 'string' || !/^[A-Za-z]$/.test(letter.trim());
+            })) return null;
+            letters = letters.map(function (letter) { return letter.trim(); });
+        } catch (_) { return null; }
+    } else {
+        text = text.replace(/^["'“”‘’(（【]+\s*/, '').replace(/\s*["'“”‘’）)】.．:：]+$/, '');
+        if (/^[A-Za-z]$/.test(text)) letters = [text];
+        else if (/^[A-Z]+$/.test(text)) letters = text.split('');
+        else {
+            letters = text.split(/[|｜¦,，、;；\s和与及]+/);
+            if (letters.length < 2 || letters.some(function (letter) { return !/^[A-Za-z]$/.test(letter); })) return null;
         }
     }
-    return indices.length > 0 ? indices : null;
+    var count = Number.isInteger(optionCount) && optionCount > 0 ? Math.min(optionCount, 26) : 26;
+    var indices = [];
+    for (var i = 0; i < letters.length; i++) {
+        var idx = letters[i].toUpperCase().charCodeAt(0) - 65;
+        if (idx < 0 || idx >= count || indices.indexOf(idx) !== -1) return null;
+        indices.push(idx);
+    }
+    return indices.length ? indices : null;
 }
 
 
@@ -2359,216 +3130,102 @@ function cxaiExtractImages(htmlStr) {
 
 function cxaiMatchByLetter(answerStr, optionCount) {
     if (!answerStr || !optionCount) return -1;
-    var s = answerStr.replace(/[\s\u3000]+/g, '').trim();
-    // 答案含中文时，其中的字母多为术语的一部分（如 "GB2312"、"ABC编码"），不当作选项字母
-    if (/[\u4e00-\u9fa5]/.test(s)) return -1;
-    var m = s.match(/([A-Ga-g])(?=[^A-Za-z\u4e00-\u9fa5]*$)/);
-    if (!m) {
-        m = s.match(/[\u201c\u201d\u2018\u2019\u300c]([A-Ga-g])[\u201c\u201d\u2018\u2019\u300d]/);
-    }
-    if (!m || !m[1]) {
-        var _pure = s.replace(/[^A-Za-z]/g, '');
-        if (_pure.length === 1 && /[A-Ga-g]/.test(_pure)) {
-            var _idx = _pure.toUpperCase().charCodeAt(0) - 65;
-            if (_idx >= 0 && _idx < optionCount) return _idx;
-        }
-    }
-    if (m && m[1]) {
-        var idx = m[1].toUpperCase().charCodeAt(0) - 65;
-        if (idx >= 0 && idx < optionCount) return idx;
-    }
-    return -1;
+    var match = String(answerStr).trim().replace(/[\uFF01-\uFF5E]/g, function (letter) { return String.fromCharCode(letter.charCodeAt(0) - 65248); }).match(/^["'“”‘’(（【\[]*\s*([A-Za-z])\s*[\].、．:：,，;；"'“”‘’）)】]*$/);
+    if (!match) return -1;
+    var idx = match[1].toUpperCase().charCodeAt(0) - 65;
+    return idx >= 0 && idx < optionCount ? idx : -1;
 }
 
 function cxaiMatchMultipleByLetter(answerStr, optionCount) {
     if (!answerStr || !optionCount) return [];
-    var s = answerStr.replace(/[\s\u3000]+/g, '').trim();
-    // 答案含中文时字母多为术语的一部分（如 "ABC编码"），不当作选项字母（题库字母串不会带中文）
-    if (/[\u4e00-\u9fa5]/.test(s)) return [];
-    var letters = s.match(/[A-Ga-g]/g);
-    if (!letters || letters.length < 2) return [];
-    var indices = [];
-    var seen = {};
+    var text = String(answerStr).trim().replace(/[\uFF01-\uFF5E]/g, function (letter) { return String.fromCharCode(letter.charCodeAt(0) - 65248); }), letters;
+    if (/^\[/.test(text)) {
+        try { letters = JSON.parse(text); } catch (_) { return []; }
+        if (!Array.isArray(letters)) return [];
+    } else if (/^[A-Z]+$/.test(text)) letters = text.split('');
+    else letters = text.split(/[|｜¦,，、;；\s和与及]+/);
+    if (letters.length < 2) return [];
+    var result = [];
     for (var i = 0; i < letters.length; i++) {
-        var idx = letters[i].toUpperCase().charCodeAt(0) - 65;
-        if (idx >= 0 && idx < optionCount && !seen[idx]) {
-            seen[idx] = true;
-            indices.push(idx);
-        }
+        if (typeof letters[i] !== 'string' || !/^[A-Za-z]$/.test(letters[i].trim())) return [];
+        var idx = letters[i].trim().toUpperCase().charCodeAt(0) - 65;
+        if (idx < 0 || idx >= optionCount || result.indexOf(idx) !== -1) return [];
+        result.push(idx);
     }
-    return indices.length >= 2 ? indices : [];
+    return result;
 }
 
 function cxaiFindAnswerIndex(optionsArr, answerStr) {
-    // ★ 优先：数字索引直接使用（题库返回的索引号）
-    if (/^\d+$/.test(answerStr)) {
-        var numIdx = parseInt(answerStr, 10);
-        if (numIdx >= 0 && numIdx < optionsArr.length) {
-            console.log('[AI智脑Pro匹配] 数字索引直接命中: 答案"' + answerStr + '" → 选项[' + numIdx + '] = "' + optionsArr[numIdx] + '"');
-            return numIdx;
-        }
+    if (!Array.isArray(optionsArr) || !optionsArr.length) return -1;
+    var rawAnswer = String(answerStr == null ? '' : answerStr).trim(), direct = [];
+    for (var d = 0; d < optionsArr.length; d++) {
+        if (String(optionsArr[d] == null ? '' : optionsArr[d]).trim() === rawAnswer) direct.push(d);
     }
-    // 文本精确匹配
-    var _i = optionsArr.findIndex(function (item) { return item === answerStr; });
-    if (_i !== -1) return _i;
-    // ★ 去标点精确匹配（解决 AI 返回答案缺少末尾标点的问题）
-    var _stripPunc = function(s) { return s.replace(/[。，、；：！？…·""''【】（）《》\.\,\;\!\?\:\'\"\(\)\[\]\<\>\n\r\t\s　～~—\-–​‌‍﻿]/g, '').trim(); };
-    var _strippedAnswer = _stripPunc(answerStr);
-    if (_strippedAnswer.length > 0) {
-        var _j = optionsArr.findIndex(function (item) { return _stripPunc(item) === _strippedAnswer; });
-        if (_j !== -1) {
-            console.log('[AI智脑Pro匹配] 去标点匹配命中: 答案"' + answerStr + '" → 选项[' + _j + '] = "' + optionsArr[_j] + '"');
-            return _j;
-        }
+    if (direct.length) return direct.length === 1 ? direct[0] : -1;
+    var answer = cxai_choiceBody(answerStr);
+    if (!answer) return -1;
+    var options = optionsArr.map(cxai_choiceText), normalized = cxai_choiceText(answer);
+    var labeled = answer.match(/^([A-Za-z])\s*[.、．:：)）]\s*(.+)$/);
+    if (labeled) {
+        var labeledIndex = labeled[1].toUpperCase().charCodeAt(0) - 65;
+        return labeledIndex >= 0 && labeledIndex < options.length && cxai_choiceText(labeled[2]) === options[labeledIndex] ? labeledIndex : -1;
     }
-    // 字母索引匹配（仅当答案是纯字母格式时才使用，避免从解释性文本中误提取技术术语的字母）
-    var _letterIdx = cxaiExtractLetterIndices(answerStr, optionsArr.length);
-    var _cleanedAnswer = answerStr.replace(/[\|｜\n;；,，、\s]/g, '');
-    if (_letterIdx && _letterIdx.length > 0 && /^[A-Za-z]+$/.test(_cleanedAnswer)) {
-        cxai_logger('字母索引匹配: ' + answerStr + ' → 选项[' + _letterIdx[0] + ']', 'blue');
-        return _letterIdx[0];
+    var caseExact = [], caseAnswer = cxai_choiceText(answer, true);
+    for (var c = 0; c < optionsArr.length; c++) if (caseAnswer && cxai_choiceText(optionsArr[c], true) === caseAnswer) caseExact.push(c);
+    if (caseExact.length) return caseExact.length === 1 ? caseExact[0] : -1;
+    var exact = [];
+    for (var i = 0; i < options.length; i++) if (normalized && options[i] === normalized) exact.push(i);
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) return -1;
+    var letters = cxaiExtractLetterIndices(answer, options.length);
+    if (letters) return letters.length === 1 ? letters[0] : -1;
+    if (/^\d+$/.test(answer)) {
+        var numeric = Number(answer);
+        return Number.isInteger(numeric) && numeric >= 0 && numeric < options.length ? numeric : -1;
     }
-    // ★ 答案以 "C. 选项文本" / "C、选项文本" 形式给出，且剩余文本与该选项匹配
-    var _leadMatch = answerStr.match(/^([A-Ga-g])[.、。,，;；:：\)\]）】\s]+(.+)$/);
-    if (_leadMatch && optionsArr && optionsArr.length > 0) {
-        var _leadIdx = _leadMatch[1].toUpperCase().charCodeAt(0) - 65;
-        var _leadRest = _stripPunc(_leadMatch[2]);
-        if (_leadIdx >= 0 && _leadIdx < optionsArr.length && _leadRest.length > 0) {
-            var _leadOptNorm = _stripPunc(optionsArr[_leadIdx]);
-            if (_leadOptNorm && (_leadRest === _leadOptNorm || _leadOptNorm.indexOf(_leadRest) !== -1 || _leadRest.indexOf(_leadOptNorm) !== -1)) {
-                cxai_logger('字母+选项文本匹配: ' + answerStr + ' → 选项[' + _leadIdx + ']', 'blue');
-                return _leadIdx;
-            }
-        }
-    }
-    // 模糊匹配
-    return cxai_findBestFuzzyMatch(optionsArr, answerStr);
+    if (cxai_choiceIsExplanation(answer)) return -1;
+    return cxai_choiceFuzzyIndex(options, normalized);
 }
 
 
 function cxaiFindMultipleIndices(optionsArr, answerStr) {
-    // ★ 优先：数字索引直接使用（支持 | , ; 、和 等多种分隔符，如 "0|2|3"、"0,1"、"1和2"、"选项1和选项2"）
-    // 剥离 "选项"/"第" 前缀后再检测纯数字序列
-    var _cleaned = answerStr.replace(/选项|第/g, '');
-    if (/^\d[\d\s|,;，、和]+$/.test(_cleaned) || /^\d+$/.test(_cleaned)) {
-        var nums = _cleaned.split(/[\s|,;，、和]+/).map(function(s) { return parseInt(s, 10); }).filter(function(n) {
-            return !isNaN(n) && n >= 0 && n < optionsArr.length;
-        });
-        if (nums.length > 0) {
-            console.log('[AI智脑Pro匹配] 多选数字索引直接命中: "' + answerStr + '"' + (_cleaned !== answerStr ? ' (清洗后: "' + _cleaned + '")' : '') + ' → 选项' + JSON.stringify(nums));
-            return nums;
-        }
+    if (!Array.isArray(optionsArr) || !optionsArr.length) return [];
+    var rawAnswer = String(answerStr == null ? '' : answerStr).trim(), direct = [];
+    for (var d = 0; d < optionsArr.length; d++) {
+        if (String(optionsArr[d] == null ? '' : optionsArr[d]).trim() === rawAnswer) direct.push(d);
     }
-
-    // ★ 优先：字母索引匹配（处理 "A|B|C"、"A、B、C"、"ABC"、"A B C" 等字母格式）
-    // 安全检查：只有当答案在去除分隔符和空格后仅含字母时才使用字母索引（避免误判含中文的文本答案）
-    var _letterIdx = cxaiExtractLetterIndices(answerStr, optionsArr.length);
-    var _answerLettersOnly = answerStr.replace(/[\|｜\n;；,，、\s]/g, '');
-    if (_letterIdx && _letterIdx.length > 1 && /^[A-Za-z]+$/.test(_answerLettersOnly)) {
-        // 多个字母且纯字母 → 直接返回多选索引（如 "ABC" → [0,1,2]，"A|C" → [0,2]）
-        console.log('[AI智脑Pro匹配] 多选字母索引直接命中: "' + answerStr + '" → 选项' + JSON.stringify(_letterIdx));
-        return _letterIdx;
+    if (direct.length) return direct.length === 1 ? direct : [];
+    var answer = cxai_choiceBody(answerStr);
+    if (!answer) return [];
+    // 完整选项文本（如 CAD）优先于字母组合；带字母标签时同时核对正文。
+    if (/^[A-Za-z]\s*[.、．:：)）]\s*.+$/.test(answer)) {
+        var labeledIndex = cxaiFindAnswerIndex(optionsArr, answer);
+        return labeledIndex >= 0 ? [labeledIndex] : [];
     }
-
-    var _stripPunc = function(s) { return s.replace(/[。，、；：！？…·""''【】（）《》\.\,\;\!\?\:\'\"\(\)\[\]\<\>\n\r\t\s　～~—\-–​‌‍﻿]/g, '').trim(); };
-
-    // ★★★ 增强：先用分隔符拆分答案，逐片段匹配选项（解决AI返回非标准格式导致少选的问题）
-    var _parts = answerStr.split(/[\|｜\n;；,，、]+/).map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
-    if (_parts.length >= 2) {
-        var matched = [];
-        var _fuzzyEnabled = typeof cxai_isFuzzyMatchEnabled === 'function' && cxai_isFuzzyMatchEnabled();
-        for (var p = 0; p < _parts.length; p++) {
-            var part = _parts[p];
-            var partStripped = _stripPunc(part);
-            var partMatched = false;
-            // 0) 单字母片段 → 字母索引匹配（处理 "A|B|C" 格式）
-            if (/^[A-Ga-g]$/.test(part.trim())) {
-                var _li = part.trim().toUpperCase().charCodeAt(0) - 65;
-                if (_li >= 0 && _li < optionsArr.length && matched.indexOf(_li) === -1) {
-                    matched.push(_li);
-                    partMatched = true;
-                    console.log('[AI智脑Pro匹配] 片段字母索引命中: "' + part + '" → 选项' + _li);
-                }
-            }
-            if (partMatched) continue;
-            // 1) 精确包含匹配（防短答案误匹配：选项包含短答案时，必须唯一命中才采纳）
-            for (var i = 0; i < optionsArr.length; i++) {
-                if (matched.indexOf(i) !== -1) continue;
-                var optStripped = _stripPunc(optionsArr[i]);
-                var _optLen = optionsArr[i].length;
-                var _partLen = part.length;
-                // 答案包含选项 → 答案是长文本，选项是短文本，正常匹配
-                if (part.indexOf(optionsArr[i]) !== -1 || (partStripped.length > 0 && optStripped.length > 0 && partStripped.indexOf(optStripped) !== -1)) {
-                    matched.push(i);
-                    partMatched = true;
-                    break;
-                }
-                // 选项包含答案 → 需检查是否唯一命中（防止短答案同时匹配多个相似选项）
-                if (optionsArr[i].indexOf(part) !== -1 || (partStripped.length > 0 && optStripped.length > 0 && optStripped.indexOf(partStripped) !== -1)) {
-                    var _hitCount = 0;
-                    for (var ci = 0; ci < optionsArr.length; ci++) {
-                        if (optionsArr[ci].indexOf(part) !== -1 ||
-                            (partStripped.length > 0 && _stripPunc(optionsArr[ci]).indexOf(partStripped) !== -1)) _hitCount++;
-                    }
-                    if (_hitCount === 1) {
-                        matched.push(i);
-                        partMatched = true;
-                        break;
-                    } else {
-                        console.log('[AI智脑Pro匹配] 短答案"' + part + '"匹配' + _hitCount + '个选项，跳过包含匹配，交给模糊匹配处理');
-                        break; // 跳出选项循环，交给模糊匹配
-                    }
-                }
-            }
-            if (partMatched) continue;
-            // 2) 模糊匹配兜底（对未匹配的片段尝试相似度匹配）
-            if (_fuzzyEnabled && part.length >= 2) {
-                var bestIdx = -1, bestScore = 0;
-                for (var j = 0; j < optionsArr.length; j++) {
-                    if (matched.indexOf(j) !== -1) continue;
-                    var score = cxai_stringSimilarity(optionsArr[j], part);
-                    if (score > bestScore) { bestScore = score; bestIdx = j; }
-                }
-                if (bestIdx !== -1 && bestScore >= 0.5) {
-                    matched.push(bestIdx);
-                    console.log('[AI智脑Pro匹配] 片段模糊匹配: "' + part + '" → 选项' + bestIdx + ' 相似度=' + (bestScore * 100).toFixed(1) + '%');
-                }
-            }
-        }
-        if (matched.length > 0) {
-            console.log('[AI智脑Pro匹配] 分隔符拆分匹配命中(多选): "' + answerStr + '" → 拆分' + _parts.length + '段 → 匹配' + matched.length + '个 → 选项' + JSON.stringify(matched));
-            return matched;
-        }
+    var options = optionsArr.map(cxai_choiceText), normalized = cxai_choiceText(answer);
+    var caseWhole = [], caseAnswer = cxai_choiceText(answer, true);
+    for (var c = 0; c < optionsArr.length; c++) if (caseAnswer && cxai_choiceText(optionsArr[c], true) === caseAnswer) caseWhole.push(c);
+    if (caseWhole.length) return caseWhole.length === 1 ? caseWhole : [];
+    var whole = [];
+    for (var i = 0; i < options.length; i++) if (normalized && options[i] === normalized) whole.push(i);
+    if (whole.length) return whole.length === 1 ? whole : [];
+    var letters = cxaiExtractLetterIndices(answer, optionsArr.length);
+    if (letters) return letters;
+    var numericText = answer.replace(/选项|第/g, '').trim();
+    if (/^\d+(?:[|｜¦,，、;；\s和与及]+\d+)*$/.test(numericText)) {
+        var numbers = numericText.split(/[|｜¦,，、;；\s和与及]+/).map(Number);
+        if (numbers.some(function (idx) { return !Number.isInteger(idx) || idx < 0 || idx >= options.length; })) return [];
+        return Array.from(new Set(numbers));
     }
-
+    var parts = cxai_choiceParts(answer);
+    if (!parts.length || parts.some(function (part) { return !part; })) return [];
     var matched = [];
-    // 先尝试文本包含匹配（整体匹配）
-    for (var i = 0; i < optionsArr.length; i++) {
-        if (answerStr.indexOf(optionsArr[i]) !== -1) {
-            matched.push(i);
-        }
+    for (var p = 0; p < parts.length; p++) {
+        var idx = cxaiFindAnswerIndex(optionsArr, parts[p]);
+        if (idx < 0 || matched.indexOf(idx) !== -1) return [];
+        matched.push(idx);
     }
-    if (matched.length > 0) return matched;
-    // ★ 去标点包含匹配（解决 AI 返回答案缺少末尾标点的问题）
-    var _strippedAnswer = _stripPunc(answerStr);
-    if (_strippedAnswer.length > 0) {
-        for (var k = 0; k < optionsArr.length; k++) {
-            if (_strippedAnswer.indexOf(_stripPunc(optionsArr[k])) !== -1) {
-                if (matched.indexOf(k) === -1) matched.push(k);
-            }
-        }
-    }
-    if (matched.length > 0) {
-        console.log('[AI智脑Pro匹配] 去标点匹配命中(多选): "' + answerStr + '" → 选项' + JSON.stringify(matched));
-        return matched;
-    }
-    // 单字母答案回退（如 "B" 可能是单选但走到多选逻辑的情况）
-    if (_letterIdx && _letterIdx.length > 0) {
-        console.log('[AI智脑Pro匹配] 字母索引回退(多选): ' + answerStr + ' → 选项' + JSON.stringify(_letterIdx));
-        return _letterIdx;
-    }
-    // 模糊匹配
-    return cxai_findFuzzyMatchMultiple(optionsArr, answerStr);
+    return matched;
 }
 
 
@@ -2661,20 +3318,476 @@ function cxai_normalizeAnswerLoose(s) {
 //  - 单空题（blankCount<=1）不拆，含 "#" 的答案原样返回（如 "C#语言"）
 //  - 多空题按 | / # / 换行 拆分，并去掉 "(1) "、"1、"、"第1空：" 这类序号前缀
 function cxaiSplitFillAnswers(answer, blankCount) {
-    var s = String(answer == null ? '' : answer).trim();
-    if (!s) return [];
-    if (!(blankCount > 1)) return [s];
+    var value = answer;
+    if (typeof value === 'string') {
+        var s = value.trim();
+        if (!s) return [];
+        var jsonText = s.replace(/^```(?:json)?\s*\r?\n/i, '').replace(/\r?\n```\s*$/, '');
+        if (/^\[[\s\S]*\]$/.test(jsonText)) {
+            try {
+                var parsed = JSON.parse(jsonText);
+                if (Array.isArray(parsed)) value = parsed;
+            } catch (_) {}
+        }
+    }
+    if (Array.isArray(value)) {
+        if (!value.every(function (part) { return typeof part === 'string' || typeof part === 'number'; })) return [];
+        return value.map(function (part) { return String(part).trim(); });
+    }
+    var text = String(value == null ? '' : value).trim();
+    if (!text) return [];
+    if (!(blankCount > 1)) return [text];
     var parts;
-    if (s.indexOf('|') !== -1) parts = s.split('|');
-    else if (s.indexOf('#') !== -1) parts = s.split('#');
-    else if (/\n/.test(s)) parts = s.split(/\n+/);
-    else parts = [s];
-    parts = parts.map(function (p) {
-        // 去序号前缀："(1) " / "（1）" / "（一）" / "1、" / "1." / "第1空：" 等
-        return p.replace(/^\s*(?:[（(]\s*(?:\d+|[一二三四五六七八九十]+)\s*[)）]|第\s*\d+\s*空\s*[:：]?|\d+)\s*[、.．:：]?\s*/, '').trim();
-    }).filter(function (p) { return p !== ''; });
-    // 空数已知且拆出片段数不足时不再硬凑，交给调用方的回退逻辑（answers[i] || answers[0]）
+    if (text.indexOf('|') !== -1) parts = text.split('|');
+    else if (text.indexOf('¦') !== -1) parts = text.split('¦');
+    else if (text.indexOf('#') !== -1) parts = text.split('#');
+    else if (/\n/.test(text)) parts = text.split(/\r?\n/);
+    else parts = [text];
+    return parts.map(function (part) {
+        return part.replace(/^\s*(?:[（(]\s*(?:\d+|[一二三四五六七八九十]+)\s*[)）]\s*|第\s*\d+\s*空\s*[:：]\s*|\d+\s*(?:[、:：]\s*|[.．](?!\d)\s*))/, '').trim();
+    });
+}
+
+var _cxaiAutoSubmitBlocked = false;
+var _cxaiWriteVerificationFailed = false;
+var _cxaiChapterReviewPending = false;
+function cxai_markQuestionFailed(message, cause, meta) {
+    _cxaiAutoSubmitBlocked = true;
+    if (cause && cause._writeVerificationFailed) _cxaiWriteVerificationFailed = true;
+    if (cause && cause._needsReview) _cxaiChapterReviewPending = true;
+    if (typeof _cxaiQuizSkipped === 'number') _cxaiQuizSkipped++;
+    if (typeof _cxaiDesktopSkipped === 'number') _cxaiDesktopSkipped++;
+    if (message && typeof cxai_logger === 'function') cxai_logger(message, 'red');
+    cxai_answerStage('failed', message || '待人工核对', meta);
+}
+
+function cxai_answerStage(stage, detail, meta) {
+    if (typeof cxai_setQuestionStage === 'function') cxai_setQuestionStage(stage, detail, meta);
+}
+
+function cxai_captureQuestionContext(node) {
+    var meta = typeof cxai_currentQuestionMeta !== 'undefined' ? cxai_currentQuestionMeta : null;
+    var href = typeof location !== 'undefined' ? String(location.href) : null;
+    var doc = node && node.ownerDocument;
+    function docUrl() {
+        try { return doc && doc.location ? String(doc.location.href) : null; } catch (_) { return null; }
+    }
+    var originalDocUrl = docUrl();
+    return {
+        meta: meta,
+        current: function () {
+            if (node && node.isConnected === false) return false;
+            if (href !== null && String(location.href) !== href || originalDocUrl !== null && docUrl() !== originalDocUrl) return false;
+            return meta == null || typeof cxai_currentQuestionMeta === 'undefined' || cxai_currentQuestionMeta === meta;
+        },
+        check: function () {
+            if (!this.current()) {
+                var stale = new Error('题目页面已切换，未继续写入旧题');
+                stale._cancelled = true;
+                throw stale;
+            }
+            if (typeof cxai_isPaused === 'function' && cxai_isPaused()) {
+                var paused = new Error('任务已暂停');
+                paused._paused = true;
+                throw paused;
+            }
+        }
+    };
+}
+
+function cxai_unverifiedAnswerWrite(error) {
+    if (error && error._cancelled && !error._paused) return error;
+    var failure = new Error(error && error.message || '写入后的答案状态未能确认');
+    failure._writeVerificationFailed = true;
+    return failure;
+}
+
+function cxai_optionElementSelected(node) {
+    if (!node) return false;
+    var input = node.matches && node.matches('input[type="radio"], input[type="checkbox"]') ? node :
+        node.querySelector && node.querySelector('input[type="radio"], input[type="checkbox"]');
+    if (input && typeof input.checked === 'boolean') return input.checked;
+    if (node.getAttribute) {
+        var aria = node.getAttribute('aria-checked');
+        if (aria === null) aria = node.getAttribute('aria-selected');
+        if (aria === 'true' || aria === 'false') return aria === 'true';
+    }
+    var selectedClass = /(?:^|\s)(?:cur|active|checked|selected|check_answer(?:_dx)?)(?=\s|$)/;
+    if (selectedClass.test(String(node.className || ''))) return true;
+    if (node.querySelector && node.querySelector('.check_answer, .check_answer_dx, [aria-checked="true"]')) return true;
+    var label = node.getAttribute && node.getAttribute('aria-label');
+    return /(?:^|[，。；,;：:\s])(?:已选中|已选择|已选|已勾选|selected)$/i.test(String(label || '').trim());
+}
+
+function cxai_optionControls(direct) {
+    if (direct) {
+        return {
+            selected: cxai_optionElementSelected,
+            click: function (node) { node.click(); }
+        };
+    }
+    return { selected: cxai_subOptionSelected, click: function (node) { $(node).parent().click(); } };
+}
+
+function cxai_selectedOptionCount($options, direct) {
+    if (!$options || !$options.length) return 0;
+    return $options.toArray().filter(cxai_optionControls(direct).selected).length;
+}
+
+async function cxai_reviewChoiceAnswer($options, options) {
+    if (!$options || !$options.length) throw new Error('未找到本题选项');
+    var context = options.context;
+    var multiple = options.type === 1;
+    var selectedCount = cxai_selectedOptionCount($options, options.direct);
+    var redo = cxai_isRedoMode();
+    if (!redo && (selectedCount === 1 || multiple && selectedCount > 0)) return { alreadyAnswered: true };
+    if (!redo && !multiple && selectedCount > 1) throw new Error('单选控件出现多个选中项，已保留现有答案');
+    var texts = options.texts || $options.toArray().map(function (node) {
+        var text = cxai_tidyStr($(node).html()) || $(node).text();
+        return String(text || '').trim();
+    });
+    if (texts.length !== $options.length || texts.some(function (text) { return !text; })) throw new Error('题目选项尚未加载完整');
+    var promptType = options.type === 3 ? '判断题' : multiple ? '多选题' : '单选题';
+    var prompt = cxai_buildPrompt({
+        type: promptType, question: options.question, options: texts,
+        answer_format: options.type === 3 ? '只回答正确或错误' : multiple ? "用'|'分隔多个答案" : '只回答一个选项字母或选项内容'
+    });
+    context.check();
+    var answer = await cxai_getAnswer(options.type, prompt);
+    context.check();
+    if (localStorage.getItem('cxaiSetting.goodStudent') === 'true') {
+        cxai_logger('答案（仅展示，等待手动填写）：' + String(answer), 'blue');
+        return { manual: true };
+    }
+    // The user may answer while the model is working. Never replace that selection outside redo.
+    var afterAnswer = cxai_selectedOptionCount($options, options.direct);
+    if (!redo && afterAnswer) {
+        if (multiple || afterAnswer === 1) return { alreadyAnswered: true };
+        throw new Error('作答期间出现多个选中项，已保留现有答案');
+    }
+    var indexes;
+    if (options.type === 3) {
+        var judge = cxai_parseJudgeAnswer(answer);
+        var index = judge === null ? -1 : cxai_findJudgeOptionIndex(texts, judge === 'true');
+        indexes = index >= 0 ? [index] : [];
+    } else {
+        indexes = cxai_matchOptionIndexes(texts, answer, multiple);
+    }
+    var controls = cxai_optionControls(options.direct);
+    controls.context = context;
+    await cxai_applyChoiceIndexes($options, indexes, multiple, controls);
+    if (options.title && options.title[0] && localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
+        var note = options.title[0].ownerDocument.createElement('p');
+        note.style.color = 'green';
+        note.textContent = '📖 ' + cxaiGetDisplayAnswer(answer, texts);
+        options.title.append(note);
+    }
+    return { verified: true, instant: answer && answer._instant };
+}
+
+function cxai_runChoiceQuestion($options, options) {
+    var context = cxai_captureQuestionContext(options.node);
+    options.context = context;
+    function next(delay) {
+        setTimeout(function () { if (context.current() && typeof options.next === 'function') options.next(); }, delay);
+    }
+    return cxai_reviewChoiceAnswer($options, options).then(function (result) {
+        if (!context.current()) return;
+        if (result.manual) {
+            cxai_markQuestionFailed('此题仅展示答案，等待手动核对', null, context.meta);
+            if (!options.stopOnFailure) next(cxaiCfg.time);
+            return;
+        }
+        if (result.alreadyAnswered) cxai_answerStage('skipped', '保留已有作答', context.meta);
+        cxai_logger(result.alreadyAnswered ? '此题已有作答，未覆盖' : '选项写入已核对，准备下一题', 'green');
+        next(result.alreadyAnswered || result.instant ? 30 : cxaiCfg.time);
+    }).catch(function (error) {
+        if (!context.current()) return;
+        var continueForReview = options.continueOnReview && error && error._needsReview && !error._writeVerificationFailed;
+        if (error && error._cancelled && !error._paused && !continueForReview) return;
+        if (error && error._paused) {
+            if (typeof options.retry === 'function') setTimeout(function () { if (context.current()) options.retry(); }, 5000);
+            return;
+        }
+        cxai_markQuestionFailed(error && error.message || '选项未完成，请手动核对', error, context.meta);
+        if ((!options.stopOnFailure || continueForReview) && !(error && error._writeVerificationFailed)) next(cxaiCfg.time);
+    });
+}
+
+function cxai_answerPlainText(value) {
+    var text = String(value == null ? '' : value);
+    if (/<\/?(?:p|div|span|br|strong|b|i|u|em|font)(?:\s|>|\/)/i.test(text)) {
+        text = text.replace(/<br\s*\/?\s*>/gi, '\n').replace(/<[^>]*>/g, '');
+        text = text.replace(/&nbsp;|&#160;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&amp;/gi, '&');
+    }
+    return text.replace(/\u200b/g, '').trim();
+}
+
+function cxai_getFillEditor(node) {
+    if (!node) return null;
+    if (node.tagName && node.tagName !== 'TEXTAREA') return null;
+    var id = node.id || node.name;
+    if (!id) return null;
+    var win = node.ownerDocument && node.ownerDocument.defaultView;
+    var ue = null;
+    try { ue = win && win.UE; } catch (_) {}
+    if (!ue && typeof UE !== 'undefined') ue = UE;
+    if (!ue) return null;
+    try {
+        if (ue.instants) {
+            var keys = Object.keys(ue.instants);
+            for (var i = 0; i < keys.length; i++) {
+                var candidate = ue.instants[keys[i]];
+                if (candidate && (candidate.key === id || candidate.id === id || candidate.container && candidate.container.id === id)) return candidate;
+            }
+        }
+        var looksLikeEditor = /^(?:answerEditor|ananas-editor|ueditor)/i.test(id);
+        try { looksLikeEditor = looksLikeEditor || Boolean(node.closest && node.closest('.subEditor, .divText, [data-editorindex], .XztiHover1')); } catch (_) {}
+        if (looksLikeEditor && typeof ue.getEditor === 'function') return ue.getEditor(id);
+    } catch (_) {}
+    return null;
+}
+
+function cxai_readFillValue(node) {
+    var editor = cxai_getFillEditor(node);
+    try {
+        if (editor && typeof editor.getContentTxt === 'function') return editor.getContentTxt();
+        if (editor && typeof editor.getContent === 'function') return editor.getContent();
+    } catch (_) {}
+    return node && (node.value != null ? node.value : node.textContent) || '';
+}
+
+function cxai_setFillNativeValue(node, value) {
+    if (!node) throw new Error('未找到填空输入区域');
+    var win = node.ownerDocument && node.ownerDocument.defaultView;
+    var descriptor = null;
+    try {
+        var prototype = node.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+        descriptor = Object.getOwnPropertyDescriptor(prototype, 'value');
+    } catch (_) {}
+    if (descriptor && descriptor.set) descriptor.set.call(node, value);
+    else node.value = value;
+    if (typeof node.dispatchEvent === 'function') {
+        var EventClass = win && win.Event || (typeof Event !== 'undefined' && Event);
+        if (EventClass) ['input', 'change', 'blur'].forEach(function (name) { node.dispatchEvent(new EventClass(name, { bubbles: true })); });
+    }
+}
+
+function cxai_setFillEditorValue(editor, value) {
+    return new Promise(function (resolve, reject) {
+        var finished = false;
+        var timer = setTimeout(function () { if (!finished) { finished = true; reject(new Error('填空编辑器未准备好')); } }, 5000);
+        function write() {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            try {
+                if (typeof cxai_isPaused === 'function' && cxai_isPaused()) {
+                    var pauseError = new Error('任务已暂停');
+                    pauseError._paused = true;
+                    throw pauseError;
+                }
+                var html = String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\r?\n/g, '<br>');
+                editor.setContent(html);
+                resolve();
+            } catch (error) { reject(error); }
+        }
+        if (editor.isReady === false && typeof editor.ready === 'function') editor.ready(write);
+        else write();
+    });
+}
+
+function cxai_makeFillTargets(fields) {
+    return Array.prototype.slice.call(fields || []).map(function (node) {
+        if (node && typeof node.read === 'function' && typeof node.write === 'function') return node;
+        return {
+            read: function () { return cxai_readFillValue(node); },
+            write: async function (value) {
+                var editor = cxai_getFillEditor(node);
+                if (editor && typeof editor.setContent === 'function') await cxai_setFillEditorValue(editor, value);
+                cxai_setFillNativeValue(node, value);
+            }
+        };
+    });
+}
+
+function cxai_fillFieldsComplete(fields) {
+    var targets = cxai_makeFillTargets(fields);
+    return targets.length > 0 && targets.every(function (target) {
+        try {
+            var text = cxai_answerPlainText(target.read());
+            return Boolean(text) && !/^(?:暂无答案|无答案|不确定|不知道|null|undefined)$/i.test(text);
+        } catch (_) { return false; }
+    });
+}
+
+function cxai_requireFillAnswers(answer, count) {
+    var parts = cxaiSplitFillAnswers(answer, count);
+    if (!(count > 0) || parts.length !== count || parts.some(function (part) { return typeof part !== 'string' || !part.trim() || /^(?:暂无答案|无答案|不确定|不知道|null|undefined)$/i.test(part.trim()); })) {
+        throw new Error('答案数量与填空数量不一致，已保留原答案，请手动核对');
+    }
     return parts;
+}
+
+async function cxai_writeFillAnswers(answer, fields, preserveWhitespace) {
+    var targets = cxai_makeFillTargets(fields);
+    var parts = cxai_requireFillAnswers(answer, targets.length);
+    if (preserveWhitespace) {
+        var originalParts = Array.isArray(answer) ? answer : null;
+        if (!originalParts && typeof answer === 'string') {
+            try {
+                var jsonText = answer.trim().replace(/^```(?:json)?\s*\r?\n/i, '').replace(/\r?\n```\s*$/, '');
+                var parsed = JSON.parse(jsonText);
+                if (Array.isArray(parsed)) originalParts = parsed;
+            } catch (_) {}
+        }
+        if (originalParts && originalParts.length === parts.length) parts = originalParts.map(function (part) { return String(part); });
+    }
+    var meta = typeof cxai_currentQuestionMeta !== 'undefined' ? cxai_currentQuestionMeta : null;
+    var context = cxai_captureQuestionContext(meta && (meta.questionRoot || meta.rootNode) || fields && fields[0]);
+    var preserveExisting = !cxai_isRedoMode();
+    var expected = [];
+    var attempted = false;
+    function normalize(value) {
+        var plain = String(value == null ? '' : value).replace(/\r\n?/g, '\n');
+        return preserveWhitespace ? plain : cxai_answerPlainText(plain).replace(/\s+/g, ' ');
+    }
+    try {
+        context.check();
+        for (var i = 0; i < targets.length; i++) {
+            context.check();
+            var before = targets[i].read();
+            var prior = cxai_answerPlainText(before);
+            if (preserveExisting && prior && !/^(?:暂无答案|无答案|不确定|不知道|null|undefined)$/i.test(prior)) {
+                expected[i] = normalize(before);
+                continue;
+            }
+            expected[i] = normalize(parts[i]);
+            attempted = true;
+            await targets[i].write(parts[i]);
+            context.check();
+            if (normalize(targets[i].read()) !== expected[i]) throw new Error('第' + (i + 1) + '空写入后未能确认，已停止自动提交');
+        }
+        if (!cxai_fillFieldsComplete(targets) || targets.some(function (target, index) { return normalize(target.read()) !== expected[index]; })) {
+            throw new Error('答题控件回读不一致，已停止自动提交');
+        }
+    } catch (error) {
+        if (attempted) throw cxai_unverifiedAnswerWrite(error);
+        throw error;
+    }
+    cxai_answerStage(attempted ? 'verified' : 'skipped', attempted ? '文本控件已核对' : '保留已有作答', context.meta);
+    return parts;
+}
+
+async function cxai_applyChoiceIndexes($options, indexes, isMultiple, controls) {
+    if (!$options || !Array.isArray(indexes) || !indexes.length || new Set(indexes).size !== indexes.length || indexes.some(function (index) { return !Number.isInteger(index) || index < 0 || index >= $options.length; }) || !isMultiple && indexes.length !== 1) throw new Error('选项答案不完整');
+    var nodes = $options.toArray();
+    controls = controls || cxai_optionControls(false);
+    var context = controls.context || cxai_captureQuestionContext(nodes[0]);
+    var check = function () {
+        context.check();
+        if (nodes.some(function (node) { return !node || node.isConnected === false; })) {
+            var error = new Error('选项控件已变更，未继续操作');
+            error._cancelled = true;
+            throw error;
+        }
+    };
+    var attempted = false;
+    var target = new Set(indexes);
+    async function click(index) {
+        check();
+        attempted = true;
+        controls.click(nodes[index], index);
+        await new Promise(function (resolve) { setTimeout(resolve, 150); });
+    }
+    function sameSelection() {
+        return nodes.every(function (node, index) { return Boolean(controls.selected(node, index)) === target.has(index); });
+    }
+    try {
+        check();
+        if (isMultiple) {
+            for (var i = 0; i < nodes.length; i++) {
+                if (!target.has(i) && controls.selected(nodes[i], i)) await click(i);
+            }
+        }
+        for (var j = 0; j < indexes.length; j++) {
+            if (!controls.selected(nodes[indexes[j]], indexes[j])) await click(indexes[j]);
+        }
+        var deadline = Date.now() + 1800;
+        for (;;) {
+            check();
+            if (sameSelection()) break;
+            if (Date.now() >= deadline) throw new Error('点击后的完整选项状态未能确认');
+            await new Promise(function (resolve) { setTimeout(resolve, 100); });
+        }
+    } catch (error) {
+        if (attempted || !(error && (error._paused || error._cancelled))) throw cxai_unverifiedAnswerWrite(error);
+        throw error;
+    }
+    if (!controls.silentStage) cxai_answerStage('verified', '已核对完整选项集合', context.meta);
+}
+
+function cxai_makeQuizFillTargets($container, contextWindow) {
+    return $container.find('[data-editorindex]').toArray().map(function (block) {
+        var index = $(block).attr('data-editorindex');
+        var itemId = $(block).attr('data-itemid');
+        var textarea = $(block).find('textarea').first()[0];
+        if (!textarea && itemId) textarea = $container.find('textarea').filter(function () { return this.id === 'answer' + itemId || this.name === 'answer' + itemId; })[0];
+        function editor() {
+            try {
+                if (contextWindow.editors && contextWindow.editors[index]) return contextWindow.editors[index].ueditor;
+                if (contextWindow.UE && contextWindow.UE.instants && contextWindow.UE.instants['ueditorInstant' + index]) return contextWindow.UE.instants['ueditorInstant' + index];
+            } catch (_) {}
+            return cxai_getFillEditor(textarea);
+        }
+        return {
+            read: function () {
+                var instance = editor();
+                try {
+                    if (instance && typeof instance.getContentTxt === 'function') return instance.getContentTxt();
+                    if (instance && typeof instance.getContent === 'function') return instance.getContent();
+                } catch (_) {}
+                return textarea && textarea.value || '';
+            },
+            write: async function (value) {
+                var instance = editor();
+                if (!instance && !textarea) throw new Error('未找到填空编辑器实例');
+                if (instance) await cxai_setFillEditorValue(instance, value);
+                if (textarea) cxai_setFillNativeValue(textarea, value);
+            }
+        };
+    });
+}
+
+function cxai_makeDesktopFillTargets($wrappers) {
+    return $wrappers.toArray().map(function (wrapper) {
+        var textarea = $(wrapper).find('textarea').first()[0];
+        var iframe = $(wrapper).find('iframe').first()[0];
+        function editable() {
+            try {
+                var doc = iframe && (iframe.contentDocument || iframe.contentWindow.document);
+                return doc && (doc.querySelector('.view') || doc.body);
+            } catch (_) { return null; }
+        }
+        return {
+            read: function () {
+                var body = editable();
+                return body && cxai_answerPlainText(body.textContent) ? body.textContent : textarea && cxai_readFillValue(textarea) || '';
+            },
+            write: async function (value) {
+                var instance = cxai_getFillEditor(textarea);
+                var body = editable();
+                if (instance) await cxai_setFillEditorValue(instance, value);
+                else if (body) {
+                    body.textContent = value;
+                    var win = body.ownerDocument.defaultView;
+                    if (win && win.Event) ['input', 'change'].forEach(function (name) { body.dispatchEvent(new win.Event(name, { bubbles: true })); });
+                }
+                if (textarea) cxai_setFillNativeValue(textarea, value);
+                if (!instance && !body && !textarea) throw new Error('未找到可写入的填空编辑器');
+            }
+        };
+    });
 }
 
 function cxai_findBestFuzzyMatch(optionTexts, aiAnswer, threshold, silent) {
@@ -2768,47 +3881,42 @@ function cxai_applyRateToCurrentMedia() {
 }
 
 function cxai_parseJudgeAnswer(agrs) {
-    if (!agrs) return null;
-    var s = agrs.replace(/[。，.,!！\s]/g, '').toLowerCase();
-    // 含中文的答案（如 "这个说法是正确的"）只按中文词判断，避免英文术语里的 t/f/b 干扰
-    if (/[\u4e00-\u9fa5]/.test(s)) {
-        if (/错误|否|不正确|不对|错/.test(s)) return 'false';
-        if (/正确|是|对/.test(s)) return 'true';
-        return null;
-    }
-    var trueWords = ['正确', '是', '对', '√', 't', 'true', 'ri', 'right', 'yes', 'a'];
-    var falseWords = ['错误', '否', '错', '×', 'f', 'false', 'wr', 'wrong', 'no', 'b'];
-    // 精确匹配
-    for (var i = 0; i < trueWords.length; i++) {
-        if (s === trueWords[i]) return 'true';
-    }
-    for (var i = 0; i < falseWords.length; i++) {
-        if (s === falseWords[i]) return 'false';
-    }
-    // 纯英文短答案（≤5字符）才做包含匹配，长句多为解释性文本不再猜
-    if (s.length <= 5) {
-        for (var i = 0; i < falseWords.length; i++) {
-            if (s.indexOf(falseWords[i]) !== -1) return 'false';
-        }
-        for (var i = 0; i < trueWords.length; i++) {
-            if (s.indexOf(trueWords[i]) !== -1) return 'true';
-        }
-    }
-    return null;
+    if (agrs === undefined || agrs === null) return null;
+    var raw = String(agrs).trim().replace(/[\uFF01-\uFF5E]/g, function (letter) { return String.fromCharCode(letter.charCodeAt(0) - 65248); });
+    if (!raw) return null;
+    var conclusion = raw.match(/(?:最终答案|正确答案|答案|结论|answer)\s*(?:是|为|[:：])+\s*([^\r\n]+)\s*$/i);
+    if (conclusion && conclusion[1].trim() !== raw) return cxai_parseJudgeAnswer(conclusion[1]);
+    var compact = raw.replace(/[。，.,!！\s"'“”‘’（）()]/g, '').toLowerCase();
+    var trueWords = ['正确', '是', '对', '√', '✓', '✔', 't', 'true', 'ri', 'right', 'yes', 'a'];
+    var falseWords = ['错误', '否', '错', '×', '✗', '✘', 'f', 'false', 'wr', 'wrong', 'no', 'b'];
+    if (trueWords.indexOf(compact) !== -1) return 'true';
+    if (falseWords.indexOf(compact) !== -1) return 'false';
+    if (/不(?:一定|总是)(?:正确|错误|不正确)|未必(?:正确|错误)|不能确定|无法确定|不确定|(?:可能|也许|或许|大概)(?:是)?(?:正确|错误|对|错)|\b(?:possibly|probably|maybe)\s+(?:true|false|right|wrong|correct|incorrect)\b|\bnot\s+necessarily\s+(?:true|false|right|wrong|correct|incorrect)\b|\bnot\s+(?:entirely|completely|wholly|fully)\s+(?:false|wrong|incorrect)\b/i.test(raw)) return null;
+    if (/不完全(?:错误|不正确)/.test(compact)) return null;
+    var marked = raw.toLowerCase()
+        .replace(/(?:并非|并不是|不是|绝非|绝不是)(?:没有|并无|毫无|无)(?:任何)?(?:不正确|不对|错误|错)|(?:并非|并不是|不是|绝非|绝不是)无误|\bnot\s+(?:without|free\s+of)\s+(?:any\s+)?(?:errors?|mistakes?)\b/g, ' __CXAI_FALSE__ ')
+        .replace(/(?:没有|并无|毫无|绝无)(?:任何|丝毫)?(?:不正确|不对)(?:的地方)?|(?:并非|并不是|不是|绝非|绝不是)(?:错误|不正确|不对)|(?:没有|并无|毫无|绝无)(?:任何|丝毫)?(?:错误|错)|没错|不错|无误|\b(?:no|without)\s+(?:any\s+)?(?:errors?|mistakes?)\b/g, ' __CXAI_TRUE__ ')
+        .replace(/\b((?:not\s+)+)(false|wrong|incorrect|true|correct|right)\b/g, function (_, negations, word) { var positive = /^(?:true|correct|right)$/.test(word); return ((negations.match(/not/g) || []).length % 2 ? !positive : positive) ? ' __CXAI_TRUE__ ' : ' __CXAI_FALSE__ '; })
+        .replace(/并非正确|并不是正确|绝非正确|绝不是正确|不(?:完全|全都)?正确|不是(?:正确|对|事实)|不对|错误|有误|不成立|不符合|否|×|✗|✘|\bnot\s+(?:entirely|completely|wholly|fully|always)\s+(?:true|correct|right)\b|\b(?:false|wrong|incorrect|no)\b/g, ' __CXAI_FALSE__ ')
+        .replace(/正确|是对的|说法对|无误|√|✓|✔|\b(?:true|right|correct|yes)\b/g, ' __CXAI_TRUE__ ');
+    var positive = marked.indexOf('__CXAI_TRUE__') !== -1;
+    var negative = marked.indexOf('__CXAI_FALSE__') !== -1;
+    // 未消解的嵌套否定保持未知，不能只取其中的“正确/错误”作反向判断。
+    if (/(?:不|并非|并不是|不是|绝非|绝不是|没有|并无|毫无|绝无|\bnot\b)/i.test(marked)) return null;
+    return positive === negative ? null : positive ? 'true' : 'false';
 }
 
 
 function cxai_findJudgeOptionIndex(optionTexts, isTrue) {
-    var trueWords = ['正确', '是', '对', '√', 'T', 'ri'];
-    var falseWords = ['错误', '否', '错', '×', 'F', 'wr'];
-    var words = isTrue ? trueWords : falseWords;
+    var expected = isTrue ? 'true' : 'false', found = -1;
     for (var i = 0; i < optionTexts.length; i++) {
-        var t = optionTexts[i];
-        for (var j = 0; j < words.length; j++) {
-            if (t.indexOf(words[j]) !== -1) return i;
+        var text = String(optionTexts[i] == null ? '' : optionTexts[i]).replace(/^\s*[A-Z]\s*[.、．:：)）]\s*/i, '').trim();
+        if (cxai_parseJudgeAnswer(text) === expected) {
+            if (found !== -1) return -1;
+            found = i;
         }
     }
-    return -1;
+    return found;
 }
 
 
@@ -2826,6 +3934,32 @@ function cxai_findAnswerTextareas($container) {
 
 
 
+
+async function cxai_answerTextControls(fields, type, promptOptions, $title) {
+    var targets = cxai_makeFillTargets(fields);
+    if (!targets.length) throw new Error('未找到可写入的文本答案区域，请手动核对');
+    if (!cxai_isRedoMode() && cxai_fillFieldsComplete(targets)) return { alreadyAnswered: true };
+    var opts = Object.assign({}, promptOptions || {});
+    opts.preserveWhitespace = true;
+    if (targets.length > 1) opts.answer_format = '按输入区域顺序返回恰好' + targets.length + '项的JSON字符串数组，完整回答每个区域；保留所有换行和缩进，不得省略或复制答案凑数';
+    var context = cxai_captureQuestionContext($title && $title[0] || fields && fields[0]);
+    var answer = await cxai_getAnswer(type, cxai_buildPrompt(opts));
+    context.check();
+    if (localStorage.getItem('cxaiSetting.goodStudent') === 'true') {
+        cxai_markQuestionFailed();
+        cxai_logger('文本题答案（仅展示，等待手动填写）：\n' + String(answer), 'blue');
+        return { manual: true, answer: answer };
+    }
+    await cxai_writeFillAnswers(targets.length === 1 ? [String(answer == null ? '' : answer)] : answer, targets, true);
+    if ($title && $title.length && localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
+        var doc = $title[0].ownerDocument;
+        var note = doc.createElement('p');
+        note.style.color = 'green';
+        note.textContent = '📖 ' + String(answer);
+        $title.append(note);
+    }
+    return { answered: true, answer: answer };
+}
 
 function cxai_isRedoMode() {
     var stored = localStorage.getItem('cxaiSetting.redo');
@@ -2858,7 +3992,10 @@ function cxaiAlert(opts) {
         try {
             // 已有弹窗则先移除，防重复
             var _old = doc.getElementById('cxai-alert-overlay');
-            if (_old) _old.parentNode.removeChild(_old);
+            if (_old) {
+                _old.dispatchEvent(new win.Event('cxai-alert-replaced'));
+                if (_old.parentNode) _old.parentNode.removeChild(_old);
+            }
 
             var _iconColor = { success: '#a5dc86', error: '#f27474', warning: '#f8bb86', info: '#3fc3ee' }[opts.icon] || '#3fc3ee';
             var _iconChar = { success: '✓', error: '✕', warning: '!', info: 'i' }[opts.icon] || 'i';
@@ -2886,10 +4023,12 @@ function cxaiAlert(opts) {
             var btn = doc.createElement('button');
             btn.style.cssText = 'min-width:120px;padding:10px 24px;border:none;border-radius:8px;background:' + (opts.confirmColor || '#7066e0') + ';color:#fff;font-size:15px;font-weight:500;cursor:pointer;';
             btn.textContent = opts.confirmText || '好的';
-            btn.addEventListener('click', function () {
+            btn.addEventListener('click', function (event) {
+                if (opts.requireTrusted && !event.isTrusted) return;
                 try { overlay.parentNode.removeChild(overlay); } catch (_) { /* empty */ }
                 resolve(true);
             });
+            overlay.addEventListener('cxai-alert-replaced', function () { resolve(false); }, { once: true });
 
             if (opts.showCancel) {
                 box.appendChild(iconEl); box.appendChild(titleEl); box.appendChild(textEl);
@@ -2911,6 +4050,7 @@ function cxaiAlert(opts) {
             doc.body.appendChild(overlay);
             win.setTimeout(function () { try { overlay.style.opacity = '1'; } catch (_) { /* empty */ } }, 0);
         } catch (e) {
+            if (opts.requireTrusted) { resolve(false); return; }
             // 极端情况下兜底到原生弹窗
             try { alert((opts.title || '') + '\n' + (opts.text || '')); } catch (_) { /* empty */ }
             resolve(true);
@@ -2972,6 +4112,413 @@ function cxaiEnsureSwalCss() {
         document.head.appendChild(styleEl);
         if (!_hasSwalCss) console.log('[AI智脑Pro] 已注入 Swal 弹窗样式兜底（@require 的样式注入未生效）');
     } catch (e) { /* ignore */ }
+}
+
+function cxai_setQuestionStage(stage, message, meta) {
+    meta = meta || cxai_currentQuestionMeta;
+    if (!meta || !meta.questionRoot || meta.questionRoot.isConnected === false) return;
+    var root = meta.questionRoot;
+    var previous = _cxaiQuestionReview.get(root);
+    if (previous && previous.meta === meta && (previous.stage === 'failed' || previous.stage === 'saved') &&
+        stage !== 'failed' && stage !== 'saved') return;
+    _cxaiQuestionReview.set(root, { meta: meta, stage: stage, message: String(message || '').slice(0, 180) });
+    if (_cxaiQuestionReview.size > 100) _cxaiQuestionReview.delete(_cxaiQuestionReview.keys().next().value);
+    cxai_renderQuestionReview();
+}
+
+function cxai_trackQuestion(meta, root) {
+    meta.questionRoot = root || null;
+    cxai_currentQuestionMeta = meta;
+    cxai_setQuestionStage('identified', '', meta);
+}
+
+function cxai_recordFormulaForReview(text, meta) {
+    if (!meta || !meta.questionRoot || typeof cxai_hasPreviewFormula !== 'function') return;
+    if (localStorage.getItem('cxaiSetting.formulaRichEnabled') !== 'true') return;
+    var item = _cxaiQuestionReview.get(meta.questionRoot);
+    if (!item || item.meta !== meta || !cxai_hasPreviewFormula(String(text))) return;
+    meta.formulaReviewText = String(text).slice(0, 4000);
+    cxai_renderQuestionReview();
+}
+
+function cxai_renderQuestionReview() {
+    var doc = document;
+    try { if (top.document.getElementById('cxai-question-review')) doc = top.document; } catch (_) {}
+    var list = doc.getElementById('cxai-question-review');
+    if (!list) return;
+    list.dataset.state = 'ready';
+    if (!_cxaiQuestionReviewSection || _cxaiQuestionReviewSection.parentNode !== list) {
+        var section = doc.createElement('div');
+        _cxaiQuestionReviewSection = section;
+        list.appendChild(section);
+        window.addEventListener('pagehide', function () { section.remove(); }, { once: true });
+    }
+    var items = [];
+    _cxaiQuestionReview.forEach(function (item, root) {
+        if (root.isConnected === false) _cxaiQuestionReview.delete(root);
+        else items.push(item);
+    });
+    var labels = { identified: '已识别', solving: '处理中', filled: '已写入', verified: '已核对', saving: '保存中',
+        saved: '已保存', failed: '待核对', skipped: '已跳过' };
+    var fragment = doc.createDocumentFragment();
+    _cxaiQuestionReviewSection.hidden = !items.length;
+    items.sort(function (a, b) { return Number(b.stage === 'failed') - Number(a.stage === 'failed'); });
+    items.slice(0, 100).forEach(function (item) {
+        var row = doc.createElement('div'), title = doc.createElement('div'), locate = doc.createElement('button');
+        var meta = item.meta, root = meta.questionRoot;
+        row.className = 'cxai-panel-row';
+        row.style.gap = '6px';
+        title.style.minWidth = '0';
+        title.style.flex = '1';
+        title.style.overflowWrap = 'anywhere';
+        title.className = 'cxai-panel-label';
+        title.textContent = (meta.index == null ? '' : '第' + (meta.index + 1) + '题 · ') +
+            (meta.typeName || '题目') + ' · ' + (labels[item.stage] || '待核对');
+        if (item.message) {
+            var detail = doc.createElement('div');
+            detail.className = 'cxai-panel-desc';
+            detail.textContent = item.message;
+            title.appendChild(detail);
+        }
+        row.appendChild(title);
+        locate.type = 'button';
+        locate.className = 'cxai-btn-secondary';
+        locate.textContent = '↗';
+        locate.title = '定位题目';
+        locate.setAttribute('aria-label', '定位题目');
+        locate.addEventListener('click', function () {
+            if (root.isConnected && typeof root.scrollIntoView === 'function') root.scrollIntoView({ block: 'center' });
+        });
+        row.appendChild(locate);
+        var content = meta.formulaReviewText || meta.questionText || '';
+        if (localStorage.getItem('cxaiSetting.formulaRichEnabled') === 'true' &&
+            typeof cxai_hasPreviewFormula === 'function' && cxai_hasPreviewFormula(content)) {
+            var formula = doc.createElement('button');
+            formula.type = 'button';
+            formula.className = 'cxai-btn-secondary';
+            formula.textContent = '∑';
+            formula.title = '公式预览';
+            formula.setAttribute('aria-label', '公式预览');
+            formula.addEventListener('click', function () { cxai_showFormulaPreview(content, doc, root.ownerDocument); });
+            row.appendChild(formula);
+        }
+        fragment.appendChild(row);
+    });
+    _cxaiQuestionReviewSection.replaceChildren(fragment);
+}
+
+function cxai_refreshAnswerSettingsVisibility(doc) {
+    if (!doc) return;
+    var enabled = localStorage.getItem('cxaiSetting.searchEnabled') !== 'false';
+    Array.from(doc.querySelectorAll('[data-cxai-auto-setting]')).forEach(function (node) {
+        node.hidden = !enabled;
+        node.style.display = enabled ? '' : 'none';
+    });
+    var force = doc.getElementById('cxai-force-row');
+    if (force) {
+        var visible = enabled && localStorage.getItem('cxaiSetting.sub') === 'true';
+        force.hidden = !visible;
+        force.style.display = visible ? '' : 'none';
+    }
+    ['searchEnabled', 'sub'].forEach(function (key) {
+        var toggle = doc.querySelector('.cxai-switch[data-key="' + key + '"]');
+        if (toggle) toggle.classList.toggle('on', key === 'searchEnabled' ? enabled : localStorage.getItem('cxaiSetting.sub') === 'true');
+    });
+}
+
+function cxai_refreshVisionConsent(doc) {
+    var toggle = doc && doc.getElementById('cxai-vision-consent');
+    if (!toggle || typeof cxai_visualModelAllowed !== 'function' || toggle.disabled) return;
+    var config = cxaiGetProviderConfig();
+    toggle.checked = !!cxai_visualModelAllowed(config);
+    toggle.title = config.model ? '仅授权当前模型：' + config.model : '未选择模型';
+    var label = doc.getElementById('cxai-vision-model-name');
+    if (label) label.textContent = config.model || '未选择模型';
+}
+
+// Only explicit math delimiters are previewed. Markdown code spans/fences remain literal.
+function cxai_splitPreviewFormula(source) {
+    if (typeof source !== 'string' || !source || source.length > 32768) return [];
+    var tokens = /`+|\\\(|\\\[|\$\$/g;
+    var parts = [], plainStart = 0, count = 0;
+    function escaped(index) {
+        var start = index;
+        while (index > 0 && source.charAt(index - 1) === '\\') index--;
+        return (start - index) % 2 === 1;
+    }
+    for (var token; count < 13 && (token = tokens.exec(source));) {
+        var open = token[0], start = token.index, inner = tokens.lastIndex;
+        if (escaped(start)) continue;
+        if (open.charAt(0) === '`') {
+            var end = source.indexOf(open, inner);
+            while (end >= 0 && (source.charAt(end - 1) === '`' || source.charAt(end + open.length) === '`')) {
+                end = source.indexOf(open, end + open.length);
+            }
+            if (end >= 0) tokens.lastIndex = end + open.length;
+            else if (open.length >= 3) break;
+            continue;
+        }
+        if (open === '$$' && (source.charAt(start - 1) === '$' || source.charAt(inner) === '$')) continue;
+        var close = open === '\\(' ? '\\)' : open === '\\[' ? '\\]' : '$$';
+        var candidate = source.slice(inner, inner + 1202);
+        var offset = candidate.indexOf(close);
+        while (offset >= 0 && (escaped(inner + offset) || close === '$$' && (source.charAt(inner + offset - 1) === '$' || source.charAt(inner + offset + 2) === '$'))) {
+            offset = candidate.indexOf(close, offset + close.length);
+        }
+        if (offset < 0) continue;
+        if (open !== '$$') {
+            var nested = candidate.indexOf(open);
+            while (nested >= 0 && escaped(inner + nested)) nested = candidate.indexOf(open, nested + open.length);
+            if (nested >= 0 && nested < offset) continue;
+        }
+        var tex = candidate.slice(0, offset).trim(), next = inner + offset + close.length;
+        tokens.lastIndex = next;
+        if (!tex) continue;
+        if (start > plainStart) parts.push({ text: source.slice(plainStart, start) });
+        parts.push({ text: source.slice(start, next), tex: tex, display: open !== '\\(' });
+        plainStart = next;
+        count++;
+    }
+    if (plainStart < source.length) parts.push({ text: source.slice(plainStart) });
+    return parts;
+}
+
+function cxai_hasPreviewFormula(text) {
+    return cxai_splitPreviewFormula(text).some(function (part) { return part.tex !== undefined; });
+}
+
+function cxai_isPreviewFormulaEnabled() {
+    try { return localStorage.getItem('cxaiSetting.formulaRichEnabled') === 'true'; } catch (_) { return false; }
+}
+
+var _cxaiPreviewMathCommands = new Set(('frac dfrac tfrac cfrac binom tbinom dbinom sqrt overline underline widehat widetilde hat tilde bar vec dot ddot acute grave check breve mathring ' +
+    'sum prod coprod int iint iiint oint lim limsup liminf log ln exp sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh ' +
+    'left right middle big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr langle rangle lbrace rbrace lvert rvert vert lVert rVert Vert ' +
+    'alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega ' +
+    'pm mp times cdot div ast star circ bullet cap cup setminus emptyset varnothing in notin ni le leq ge geq ne neq equiv approx simeq sim cong propto subset supset subseteq supseteq ' +
+    'infty partial nabla forall exists neg land lor therefore because angle degree perp parallel mid to mapsto implies iff gets leftarrow rightarrow leftrightarrow Leftarrow Rightarrow Leftrightarrow uparrow downarrow ' +
+    'ldots cdots vdots ddots dots dotsb dotso dotsc dotsm text mathrm mathbf mathit mathsf mathtt mathbb mathcal mathfrak operatorname limits nolimits ' +
+    'quad qquad enspace thinspace medspace thickspace negthinspace begin end textstyle displaystyle scriptstyle scriptscriptstyle').split(/\s+/));
+var _cxaiPreviewMathEnvironments = new Set('matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix cases aligned alignedat gathered split array'.split(' '));
+
+function cxai_previewFormulaIsLocal(tex) {
+    // Do not hand arbitrary TeX extension commands, macros, or links to a page renderer.
+    if (typeof tex !== 'string' || tex.length > 1200 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(tex)) return false;
+    var command = /\\([A-Za-z]+|[\s\S]|$)/g, token;
+    while ((token = command.exec(tex))) {
+        var name = token[1];
+        if (!name) return false;
+        if (!/^[A-Za-z]+$/.test(name)) {
+            if (!/^[\\{}\[\]|,;:!%$&_#^/ \t]$/.test(name)) return false;
+            continue;
+        }
+        if (!_cxaiPreviewMathCommands.has(name)) return false;
+        if (name === 'begin' || name === 'end') {
+            var environment = /^\s*\{([A-Za-z]+)\}/.exec(tex.slice(command.lastIndex));
+            if (!environment || !_cxaiPreviewMathEnvironments.has(environment[1])) return false;
+        }
+    }
+    return true;
+}
+
+var _cxaiPreviewMathNS = 'http://www.w3.org/1998/Math/MathML';
+var _cxaiPreviewMathElements = new Set('math semantics mrow mi mn mo ms mtext mspace mfrac msqrt mroot mstyle mpadded mphantom menclose msup msub msubsup munder mover munderover mmultiscripts mprescripts none mtable mtr mtd'.split(' '));
+
+function cxai_previewMathAttribute(name, value) {
+    // Allow structural MathML attributes only, never href/src/style/id/class/event handlers.
+    if (value.length > 120) return false;
+    if (/^(?:displaystyle|stretchy|symmetric|fence|separator|accent|accentunder|movablelimits|largeop)$/.test(name)) return /^(?:true|false)$/.test(value);
+    if (name === 'mathvariant') return /^(?:normal|bold|italic|bold-italic|double-struck|fraktur|bold-fraktur|script|bold-script|sans-serif|bold-sans-serif|sans-serif-italic|sans-serif-bold-italic|monospace)$/.test(value);
+    if (name === 'form') return /^(?:prefix|infix|postfix)$/.test(value);
+    if (name === 'scriptlevel') return /^[+-]?[0-6]$/.test(value);
+    if (name === 'rowspan' || name === 'columnspan') return /^(?:[1-9]|1[0-2])$/.test(value);
+    if (name === 'columnalign' || name === 'rowalign') return /^(?:left|right|center|top|bottom|baseline|axis)(?: (?:left|right|center|top|bottom|baseline|axis))*$/.test(value);
+    if (name === 'notation') return /^(?:box|roundedbox|circle|left|right|top|bottom|updiagonalstrike|downdiagonalstrike|verticalstrike|horizontalstrike)(?: (?:box|roundedbox|circle|left|right|top|bottom|updiagonalstrike|downdiagonalstrike|verticalstrike|horizontalstrike))*$/.test(value);
+    if (name === 'linethickness' && /^(?:thin|medium|thick)$/.test(value)) return true;
+    if (!/^(?:width|height|depth|minsize|maxsize|lspace|rspace|linethickness|rowspacing|columnspacing)$/.test(name)) return false;
+    return value.split(/\s+/).every(function (size) {
+        var match = /^([+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(em|ex|mu|px|%)?$/.exec(size);
+        return match && Math.abs(Number(match[1])) <= (match[2] === 'px' || match[2] === '%' ? 240 : 30);
+    });
+}
+
+function cxai_buildPreviewMathML(markup, doc, display) {
+    if (typeof markup !== 'string' || !markup || markup.length > 100000 || /<\s*[!?]/.test(markup)) return null;
+    var win = doc.defaultView;
+    var Parser = win && win.DOMParser || (typeof DOMParser !== 'undefined' && DOMParser);
+    if (!Parser) return null;
+    try {
+        var parsed = new Parser().parseFromString(markup, 'application/xml');
+        if (!parsed || parsed.getElementsByTagName('parsererror').length) return null;
+        var found = parsed.getElementsByTagNameNS(_cxaiPreviewMathNS, 'math');
+        if (found.length !== 1) return null;
+        var count = 0, characters = 0;
+        function clone(node, depth) {
+            if (++count > 1600 || depth > 40) throw new Error('公式排版内容过长');
+            if (node.nodeType === 3) {
+                var text = String(node.nodeValue || '');
+                characters += text.length;
+                if (characters > 6000) throw new Error('公式排版内容过长');
+                return doc.createTextNode(text);
+            }
+            if (node.nodeType !== 1) return null;
+            if (node.namespaceURI !== _cxaiPreviewMathNS) throw new Error('未知公式标记');
+            var tag = node.localName;
+            if (tag === 'annotation' || tag === 'annotation-xml') return null;
+            if (!_cxaiPreviewMathElements.has(tag) || (tag === 'math' && depth)) throw new Error('不支持的公式标记');
+            var element = doc.createElementNS(_cxaiPreviewMathNS, tag);
+            Array.from(node.attributes || []).forEach(function (attribute) {
+                if (!attribute.namespaceURI && cxai_previewMathAttribute(attribute.name, attribute.value)) {
+                    element.setAttribute(attribute.name, attribute.value);
+                }
+            });
+            Array.from(node.childNodes || []).forEach(function (child) {
+                var part = clone(child, depth + 1);
+                if (part) element.appendChild(part);
+            });
+            return element;
+        }
+        var result = clone(found[0], 0);
+        result.setAttribute('display', display ? 'block' : 'inline');
+        return result;
+    } catch (_) { return null; }
+}
+
+function cxai_previewFormulaRenderers(doc, sourceDocument) {
+    var views = [], renderers = [], engines = new Set();
+    function addView(view) { if (view && views.indexOf(view) === -1) views.push(view); }
+    try { addView(sourceDocument && sourceDocument.defaultView); } catch (_) {}
+    try { addView(doc.defaultView); } catch (_) {}
+    try { if (typeof unsafeWindow !== 'undefined') addView(unsafeWindow); } catch (_) {}
+    if (typeof globalThis !== 'undefined') addView(globalThis);
+    views.forEach(function (view) {
+        try {
+            var katex = view.katex;
+            if (katex && typeof katex.renderToString === 'function' && !engines.has(katex)) {
+                engines.add(katex);
+                renderers.push(function (part) {
+                    return katex.renderToString(part.tex, {
+                        output: 'mathml', displayMode: part.display, trust: false, throwOnError: true,
+                        maxExpand: 200, maxSize: 30
+                    });
+                });
+            }
+            var mathjax = view.MathJax;
+            if (mathjax && typeof mathjax.tex2mml === 'function' && !engines.has(mathjax)) {
+                engines.add(mathjax);
+                renderers.push(function (part) { return mathjax.tex2mml(part.tex, { display: part.display }); });
+            }
+        } catch (_) {}
+    });
+    return renderers;
+}
+
+var _cxaiActiveFormulaPreviews = new WeakMap();
+
+function cxai_showFormulaPreview(text, ownerDocument, sourceDocument) {
+    if (!cxai_isPreviewFormulaEnabled()) return false;
+    var doc = ownerDocument || (typeof document !== 'undefined' && document);
+    var parts = cxai_splitPreviewFormula(text);
+    var formulaCount = parts.filter(function (part) { return part.tex !== undefined; }).length;
+    if (!doc || !doc.body || !formulaCount) return false;
+    var previous = _cxaiActiveFormulaPreviews.get(doc);
+    if (previous) previous();
+    var focusReturn = doc.activeElement;
+    var dialog = doc.createElement('dialog');
+    dialog.className = 'cxai-formula-preview mathjax_ignore tex2jax_ignore';
+    dialog.setAttribute('aria-label', '公式预览');
+    dialog.style.cssText = 'box-sizing:border-box;position:fixed;inset:0;margin:auto;width:min(560px,calc(100vw - 24px));height:max-content;max-height:calc(100vh - 24px);overflow:auto;z-index:2147483647;padding:16px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0f172a;font:14px/1.6 system-ui,sans-serif;';
+    var header = doc.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px;';
+    var title = doc.createElement('h2');
+    title.style.cssText = 'margin:0;font:600 16px/1.4 system-ui,sans-serif;';
+    title.textContent = '公式预览';
+    var close = doc.createElement('button');
+    close.type = 'button';
+    close.setAttribute('aria-label', '关闭公式预览');
+    close.title = '关闭';
+    close.textContent = '×';
+    close.style.cssText = 'box-sizing:border-box;width:32px;height:32px;padding:0;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;font:20px/1 system-ui;cursor:pointer;';
+    header.appendChild(title);
+    header.appendChild(close);
+    var status = doc.createElement('div');
+    status.setAttribute('role', 'status');
+    status.style.cssText = 'color:#475569;font:13px/1.5 system-ui,sans-serif;margin:0 0 8px;';
+    status.textContent = '正在排版…';
+    var preview = doc.createElement('div');
+    preview.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:auto;border-top:1px solid #e2e8f0;padding:8px 0;';
+    var details = doc.createElement('details');
+    details.hidden = true;
+    details.style.cssText = 'border-top:1px solid #e2e8f0;padding-top:8px;color:#475569;';
+    var summary = doc.createElement('summary');
+    summary.textContent = '原文';
+    var original = doc.createElement('pre');
+    original.style.cssText = 'margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace;';
+    original.textContent = text;
+    details.appendChild(summary);
+    details.appendChild(original);
+    var work = [];
+    parts.forEach(function (part) {
+        if (part.tex === undefined) {
+            preview.appendChild(doc.createTextNode(part.text));
+            return;
+        }
+        var spot = doc.createElement('span');
+        spot.textContent = part.text;
+        preview.appendChild(spot);
+        work.push({ part: part, spot: spot });
+    });
+    dialog.appendChild(header);
+    dialog.appendChild(status);
+    dialog.appendChild(preview);
+    dialog.appendChild(details);
+    var renderers = cxai_previewFormulaRenderers(doc, sourceDocument);
+    var cursor = 0, rendered = 0, timer = null, disposed = false;
+    function remove() {
+        if (disposed) return;
+        disposed = true;
+        if (timer !== null) clearTimeout(timer);
+        if (_cxaiActiveFormulaPreviews.get(doc) === remove) _cxaiActiveFormulaPreviews.delete(doc);
+        if (dialog.open && typeof dialog.close === 'function') dialog.close();
+        dialog.remove();
+        if (focusReturn && focusReturn.isConnected && typeof focusReturn.focus === 'function') {
+            focusReturn.focus({ preventScroll: true });
+        }
+    }
+    function step() {
+        if (disposed || dialog.isConnected === false) return remove();
+        if (cursor >= work.length || cursor >= 12 || !renderers.length) {
+            status.textContent = !renderers.length ? '本页没有可用的公式渲染器，已保留原文。' : rendered === work.length
+                ? '已排版 ' + rendered + ' 个公式。' : '已排版 ' + rendered + ' / ' + work.length + ' 个公式，其余保留原文，请核对。';
+            return;
+        }
+        var item = work[cursor++];
+        if (cxai_previewFormulaIsLocal(item.part.tex)) {
+            for (var i = 0; i < renderers.length; i++) {
+                try {
+                    var result = cxai_buildPreviewMathML(renderers[i](item.part), doc, item.part.display);
+                    if (!result) continue;
+                    item.spot.textContent = '';
+                    item.spot.appendChild(result);
+                    details.hidden = false;
+                    rendered++;
+                    break;
+                } catch (_) {}
+            }
+        }
+        timer = setTimeout(step, 0);
+    }
+    close.addEventListener('click', remove);
+    dialog.addEventListener('close', remove);
+    dialog.addEventListener('keydown', function (event) { if (event.key === 'Escape') remove(); });
+    _cxaiActiveFormulaPreviews.set(doc, remove);
+    doc.body.appendChild(dialog);
+    try {
+        if (typeof dialog.showModal === 'function') dialog.showModal();
+        else dialog.setAttribute('open', '');
+    } catch (_) { dialog.setAttribute('open', ''); }
+    timer = setTimeout(step, 0);
+    return true;
 }
 
 function cxai_showBox() {
@@ -3053,6 +4600,7 @@ function cxai_showBox() {
             /* Tab Content */
             .cxai-tab-content{flex:1;overflow-y:auto;padding:12px 14px;display:none}
             .cxai-tab-content.active{display:flex;flex-direction:column}
+            #cxai-question-review:has(> div:not([hidden])) > .cxai-review-empty{display:none}
             .cxai-tab-content::-webkit-scrollbar{width:3px}
             .cxai-tab-content::-webkit-scrollbar-track{background:transparent}
             .cxai-tab-content::-webkit-scrollbar-thumb{background:rgba(255,255,255,.06);border-radius:2px}
@@ -3252,6 +4800,7 @@ function cxai_showBox() {
                         <button class="cxai-tab-btn active" data-tab="bank" title="题库设置">题库</button>
                         <button class="cxai-tab-btn" data-tab="settings" title="通用设置">设置</button>
                         <button class="cxai-tab-btn" data-tab="models" title="模型选择与切换">模型</button>
+                        <button class="cxai-tab-btn" data-tab="review" title="待复核题目">复核</button>
                         <button class="cxai-tab-btn" data-tab="logs" title="运行日志">日志</button>
                     </div>
                     <!-- Tab: 题库 -->
@@ -3299,20 +4848,28 @@ function cxai_showBox() {
                             <div class="cxai-uid">UID：<b id="cxai-uid-text">-</b></div>
                         </div>
                         <div id="cxai-userInfo" class="cxai-info-card"></div>
+                        <div class="cxai-panel-row" title="关闭时不查询题库或模型，略过章节测验；课程自动翻页开启时继续下一页或下一节"><div><div class="cxai-panel-label">自动搜题（总开关）</div></div><div class="cxai-switch on" data-key="searchEnabled"></div></div>
+                        <div id="cxai-auto-answer-settings" data-cxai-auto-setting style="display:none">
+                            <div class="cxai-panel-row" title="仅控制图片题识别，不影响文字题"><div><div class="cxai-panel-label">自动图片题（仅识图）</div></div><div class="cxai-switch on" data-key="autoQuestionImage"></div></div>
+                            <div class="cxai-panel-row"><div><div class="cxai-panel-label">模糊匹配</div></div><div class="cxai-switch on" data-key="fuzzyMatch"></div></div>
+                            <div class="cxai-panel-row"><div><div class="cxai-panel-label">重做模式</div></div><div class="cxai-switch" data-key="redo"></div></div>
+                            <div class="cxai-panel-row"><div><div class="cxai-panel-label">自动提交</div></div><div class="cxai-switch on" data-key="sub"></div></div>
+                            <div class="cxai-panel-row" id="cxai-force-row"><div><div class="cxai-panel-label">强制提交</div></div><div class="cxai-switch" data-key="force"></div></div>
+                            <div class="cxai-panel-row"><div><div class="cxai-panel-label">答案插入题目</div></div><div class="cxai-switch on" data-key="alterTitle"></div></div>
+                            <div class="cxai-panel-row"><div><div class="cxai-panel-label">公式预览</div></div><div class="cxai-switch" data-key="formulaRichEnabled"></div></div>
+                        </div>
+                        <div class="cxai-panel-desc" style="margin-top:12px">课程</div>
+                        <div class="cxai-panel-row" title="当前课程页处理完毕后进入下一页或下一节，不控制考试换题"><div><div class="cxai-panel-label">课程自动翻页</div></div><div class="cxai-switch on" data-key="courseAutoNavigate"></div></div>
                         <div class="cxai-panel-row">
                             <div><div class="cxai-panel-label">视频倍速</div></div>
                             <select class="cxai-input" id="cxaiSetting.rate" style="width:auto;padding:5px 22px 5px 8px;margin:0;font-size:11px">
                                 <option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option>
                             </select>
                         </div>
-                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">自动提交</div></div><div class="cxai-switch on" data-key="sub"></div></div>
-                        <div class="cxai-panel-row" id="cxai-force-row"><div><div class="cxai-panel-label">强制提交</div></div><div class="cxai-switch" data-key="force"></div></div>
-                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">答案插入题目</div></div><div class="cxai-switch on" data-key="alterTitle"></div></div>
-                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">重做模式</div></div><div class="cxai-switch" data-key="redo"></div></div>
-                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">模糊匹配</div></div><div class="cxai-switch on" data-key="fuzzyMatch"></div></div>
-                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">解锁粘贴</div></div><div class="cxai-switch" data-key="unlockPaste"></div></div>
-                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">启用搜题</div></div><div class="cxai-switch on" data-key="searchEnabled"></div></div>
+                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">文档阅读器滚动</div></div><div class="cxai-switch" data-key="documentReaderFallback"></div></div>
+                        <div class="cxai-panel-desc" style="margin-top:12px">辅助工具</div>
                         <div class="cxai-panel-row"><div><div class="cxai-panel-label">字体解密</div></div><div class="cxai-switch on" data-key="decrypt"></div></div>
+                        <div class="cxai-panel-row"><div><div class="cxai-panel-label">解锁粘贴</div></div><div class="cxai-switch" data-key="unlockPaste"></div></div>
                         <div id="cxai-thinking" style="display:none">
                             <div class="cxai-thinking-spinner"></div>
                             <span class="cxai-thinking-text">AI 思考中<span class="cxai-thinking-dots"><i></i><i></i><i></i></span></span>
@@ -3328,6 +4885,10 @@ function cxai_showBox() {
                             <select id="cxai-model-select" style="width:100%;padding:8px 10px;font-size:12px;border-radius:8px;border:1px solid rgba(255,255,255,.09);background:rgba(0,0,0,.2);color:rgba(220,224,236,.86);box-sizing:border-box;cursor:pointer;"></select>
                         </div>
                         <div id="cxai-model-priority-list" style="margin-bottom:8px; max-height: 180px; overflow-y: auto; border: 1px solid rgba(255,255,255,.06); border-radius: 8px; padding: 4px;"></div>
+                        <label class="cxai-panel-row" data-cxai-auto-setting title="只授权所选模型接收单题截图">
+                            <span><span class="cxai-panel-label">允许当前模型接收题图</span><br><span class="cxai-panel-desc" id="cxai-vision-model-name"></span></span>
+                            <input type="checkbox" id="cxai-vision-consent">
+                        </label>
                         <div class="cxai-panel-row" style="margin-top:8px">
                             <div><div class="cxai-panel-label">AI 答题间隔(秒)</div><div class="cxai-panel-desc">答完 AI 答案后每题停顿，与题库间隔独立</div></div>
                             <input class="cxai-input" type="number" id="cxaiSetting.aiTime" value="2.5" step="0.5" min="0" max="60" style="width:52px;margin:0;text-align:center">
@@ -3337,6 +4898,9 @@ function cxai_showBox() {
                             <input class="cxai-input" type="number" id="cxaiSetting.reqIntervalTime" value="3" style="width:52px;margin:0;text-align:center">
                         </div>
                         <button id="cxai-manage-models-btn" class="cxai-btn-primary" style="width:100%" title="添加、编辑、删除自定义模型接口">管理模型</button>
+                    </div>
+                    <div class="cxai-tab-content" id="tab-review">
+                        <div id="cxai-question-review"><p class="cxai-panel-desc cxai-review-empty">暂无题目记录</p></div>
                     </div>
                     <!-- Tab: 日志（面板内独立日志容器） -->
                     <div class="cxai-tab-content" id="tab-logs">
@@ -3418,6 +4982,7 @@ function cxai_showBox() {
                 var activeContent = _cxaiFindEl('tab-' + tabName);
                 if (activeBtn) activeBtn.classList.add('active');
                 if (activeContent) activeContent.classList.add('active');
+                if (tabName === 'review') cxai_renderQuestionReview();
                 // 切换到设置/模型 tab 时同步刷新当前模型显示，避免两个 tab 信息不一致
                 if (tabName === 'settings' || tabName === 'models') {
                     cxai_refreshCurrentModelDisplay();
@@ -3446,15 +5011,12 @@ function cxai_showBox() {
                 updateBtn.addEventListener('click', function (e) {
                     e.stopPropagation();
                     // 点击时动态查找，此时脚本已全部执行完毕
-                    var fn = (typeof unsafeWindow !== 'undefined' && unsafeWindow.cxai_checkUpdate)
-                          || (typeof window !== 'undefined' && window.cxai_checkUpdate);
+                    var fn = cxaiPrivateBridge.checkUpdate;
                     if (!fn) {
                         cxaiAlert({ title: '检查更新功能尚未加载', icon: 'warning' });
                         return;
                     }
-                    var curVer = (typeof unsafeWindow !== 'undefined' && unsafeWindow._CXAI_CUR_VER)
-                              || (typeof window !== 'undefined' && window._CXAI_CUR_VER)
-                              || '未知';
+                    var curVer = cxaiPrivateBridge.version || '未知';
                     updateBtn.classList.add('spinning');
                     var safetyTimer = setTimeout(function() {
                         updateBtn.classList.remove('spinning');
@@ -3507,7 +5069,11 @@ function cxai_showBox() {
                 'fuzzyMatch': 'cxaiSetting.fuzzyMatch',
                 'unlockPaste': 'cxaiSetting.unlockPaste',
                 'searchEnabled': 'cxaiSetting.searchEnabled',
+                'courseAutoNavigate': 'cxaiSetting.courseAutoNavigate',
                 'decrypt': 'cxaiSetting.decrypt',
+                'autoQuestionImage': 'cxaiSetting.autoQuestionImage',
+                'formulaRichEnabled': 'cxaiSetting.formulaRichEnabled',
+                'documentReaderFallback': 'cxaiSetting.documentReaderFallback',
                 'n1Enabled': 'cxaiSetting.n1Enabled',
                 'icodefEnabled': 'cxaiSetting.icodefEnabled',
                 'dxsEnabled': 'cxaiSetting.dxsEnabled'
@@ -3525,7 +5091,8 @@ function cxai_showBox() {
                     sw.classList.remove('on');
                 } else {
                     // 默认值：开关 UI 与 localStorage 同步写入，避免"看起来开、实际没开"
-                    var def = (inputId === 'cxaiSetting.searchEnabled' || inputId === 'cxaiSetting.fuzzyMatch' || inputId === 'cxaiSetting.alterTitle' || inputId === 'cxaiSetting.decrypt' || inputId === 'cxaiSetting.antiDetect' || inputId === 'cxaiSetting.icodefEnabled' || inputId === 'cxaiSetting.n1Enabled' || inputId === 'cxaiSetting.dxsEnabled') ? true : false;
+                    var def = ['autoQuestionImage', 'searchEnabled', 'courseAutoNavigate', 'fuzzyMatch',
+                        'alterTitle', 'decrypt', 'icodefEnabled', 'n1Enabled', 'dxsEnabled'].indexOf(key) !== -1;
                     if (def) {
                         sw.classList.add('on');
                         try { localStorage.setItem(inputId, 'true'); } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
@@ -3534,31 +5101,31 @@ function cxai_showBox() {
                         try { localStorage.setItem(inputId, 'false'); } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
                     }
                 }
-                // 初始化时同步强制提交开关的显示/隐藏
-                if (inputId === 'cxaiSetting.sub') {
-                    var _fr = _cxaiFindEl('cxai-force-row');
-                    if (_fr) _fr.style.display = sw.classList.contains('on') ? '' : 'none';
-                }
                 // 监听切换：自己翻转 class，不再依赖全局 iOS toggle
                 sw.addEventListener('click', function () {
                     sw.classList.toggle('on');
                     var checked = sw.classList.contains('on');
                     try { localStorage.setItem(inputId, checked ? 'true' : 'false'); } catch (_) { /* empty */ }
+                    cxai_refreshAnswerSettingsVisibility(_boxDoc);
                     // 特殊处理：各开关即时生效
                     if (inputId === 'cxaiSetting.unlockPaste') {
                         cxaiInitPasteBypassToggle(checked);
-                    } else if (inputId === 'cxaiSetting.antiDetect') {
-                        cxai_logger(checked ? '防检测已开启' : '防检测已关闭', checked ? 'green' : 'gray');
                     } else if (inputId === 'cxaiSetting.decrypt') {
                         cxai_logger(checked ? '字体解密已开启' : '字体解密已关闭', checked ? 'green' : 'gray');
                         if (checked) { try { cxai_decryptFont(); } catch (_) {} }
                     } else if (inputId === 'cxaiSetting.searchEnabled') {
-                        cxai_logger(checked ? 'AI 搜题已启用' : 'AI 搜题已关闭', checked ? 'green' : 'gray');
+                        cxai_applyAnswerSwitch(key, checked);
+                        cxai_logger(checked ? '自动搜题总开关已开启' : '自动搜题已关闭：略过章节测验；课程自动翻页开启时继续，手动搜题不受影响', checked ? 'green' : 'gray');
+                    } else if (inputId === 'cxaiSetting.courseAutoNavigate') {
+                        if (checked) cxai_resumeStudyNavigation();
+                        else cxai_stopStudyNavigation();
+                        cxai_logger(checked ? '课程自动翻页已开启' : '课程自动翻页已关闭，保留当前页面', checked ? 'green' : 'gray');
+                    } else if (inputId === 'cxaiSetting.autoQuestionImage') {
+                        cxai_applyAnswerSwitch(key, checked);
+                        cxai_logger(checked ? '自动图片题已开启（仍需授权当前视觉模型）' : '自动图片题已关闭：文字题不受影响，图片题留待核对', checked ? 'green' : 'gray');
                     } else if (inputId === 'cxaiSetting.sub') {
+                        cxai_applyAnswerSwitch(key, checked);
                         cxai_logger(checked ? '自动提交已开启' : '自动提交已关闭', checked ? 'green' : 'gray');
-                        // 自动提交关闭时隐藏强制提交开关
-                        var forceRow = _cxaiFindEl('cxai-force-row');
-                        if (forceRow) forceRow.style.display = checked ? '' : 'none';
                     } else if (inputId === 'cxaiSetting.force') {
                         cxai_logger(checked ? '强制提交已开启' : '强制提交已关闭', checked ? 'green' : 'gray');
                     } else if (inputId === 'cxaiSetting.fuzzyMatch') {
@@ -3567,8 +5134,6 @@ function cxai_showBox() {
                         cxai_logger(checked ? '答案插入题目已开启' : '答案插入题目已关闭', checked ? 'green' : 'gray');
                     } else if (inputId === 'cxaiSetting.redo') {
                         cxai_logger(checked ? '重做模式已开启' : '重做模式已关闭', checked ? 'green' : 'gray');
-                    } else if (inputId === 'cxaiSetting.examTurn') {
-                        cxai_logger(checked ? '考试自动跳转已开启' : '考试自动跳转已关闭', checked ? 'green' : 'gray');
                     } else if (inputId === 'cxaiSetting.n1Enabled') {
                         cxai_logger(checked ? 'N1搜题已启用' : 'N1搜题已关闭', checked ? 'green' : 'gray');
                         // 关闭时隐藏 N1搜题 API Key 输入框和获取按钮
@@ -3588,6 +5153,33 @@ function cxai_showBox() {
                     }
                 });
             });
+            cxai_refreshAnswerSettingsVisibility(_boxDoc);
+            var visionToggle = _cxaiFindEl('cxai-vision-consent');
+            if (visionToggle && typeof cxai_setVisualModelAllowed === 'function') {
+                visionToggle.addEventListener('change', async function (event) {
+                    if (!event.isTrusted) { cxai_refreshVisionConsent(_boxDoc); return; }
+                    var config = cxaiGetProviderConfig(), checked = visionToggle.checked;
+                    visionToggle.disabled = true;
+                    try {
+                        if (checked) {
+                            var endpoint = new URL(config.provider && config.provider.endpoint);
+                            if (!await cxaiAlert({ title: '授权发送单题截图',
+                                text: config.model + '\n' + endpoint.origin, showCancel: true, cancelText: '取消',
+                                confirmText: '仅授权此模型', icon: 'warning', requireTrusted: true })) return;
+                            if (cxai_visualModelIdentity(config) !== cxai_visualModelIdentity(cxaiGetProviderConfig())) {
+                                throw new Error('所选模型已变化，请重新授权');
+                            }
+                        }
+                        await cxai_setVisualModelAllowed(config, checked);
+                    } catch (error) {
+                        cxai_logger('图片授权未更新：' + (error && error.message || '保存失败'), 'orange');
+                    } finally {
+                        visionToggle.disabled = false;
+                        cxai_refreshVisionConsent(_boxDoc);
+                    }
+                });
+                cxai_refreshVisionConsent(_boxDoc);
+            }
             // 大学搜题酱登录区域初始显示/隐藏（与 dxsEnabled 开关同步）
             var _dxsLoginAreaInit = _cxaiFindEl('cxai-dxs-login-area');
             if (_dxsLoginAreaInit) {
@@ -4161,9 +5753,9 @@ function cxai_showModelManager() {
             var gpHtml = '';
             // 过滤：只保留 provider 仍存在且模型仍启用的项
             var validEnabled = enabledModels.filter(function (k) {
-                var parts = k.split(':');
-                if (parts.length !== 2) return false;
-                var pid = parts[0], mname = parts[1];
+                var colon = k.indexOf(':');
+                if (colon < 1) return false;
+                var pid = k.slice(0, colon), mname = k.slice(colon + 1);
                 var prov = providers.find(function (p) { return p.id === pid; });
                 if (!prov) return false;
                 if (!prov.models || prov.models.indexOf(mname) === -1) return false;
@@ -4179,9 +5771,9 @@ function cxai_showModelManager() {
             });
             for (var g = 0; g < allEnabled.length; g++) {
                 var gKey = allEnabled[g];
-                var gParts = gKey.split(':');
-                var gProviderId = gParts[0];
-                var gModelName = gParts[1];
+                var gColon = gKey.indexOf(':');
+                var gProviderId = gKey.slice(0, gColon);
+                var gModelName = gKey.slice(gColon + 1);
                 var gProvider = providers.find(function (p) { return p.id === gProviderId; });
                 if (!gProvider) continue; // provider 已删除，跳过
                 var gProviderName = gProvider.name;
@@ -4244,6 +5836,7 @@ function cxai_showModelManager() {
     if (aiToggle) {
         aiToggle.addEventListener('change', function () {
             localStorage.setItem('cxaiSetting.aiAnswerEnabled', this.checked ? 'true' : 'false');
+            cxai_applyAnswerSwitch('aiAnswerEnabled', this.checked);
             cxai_logger(this.checked ? 'AI 答题已启用' : 'AI 答题已关闭，仅使用题库', this.checked ? 'green' : 'gray');
         });
     }
@@ -4474,6 +6067,8 @@ function cxai_saveProviderFromModal() {
 }
 
 function cxai_refreshCurrentModelDisplay() {
+    cxai_refreshVisionConsent(document);
+    try { if (top.document !== document) cxai_refreshVisionConsent(top.document); } catch (_) {}
     var _cfg = cxaiGetProviderConfig();
     if (_cfg.provider && _cfg.apiKey) {
         $('#cxai-userInfo').html('当前模型: <b>' + cxai_escapeHtml(_cfg.model) + '</b> / ' + cxai_escapeHtml(_cfg.provider.name));
@@ -4496,7 +6091,6 @@ function cxai_renderModelSelectors() {
     var currentProviderKey = localStorage.getItem('cxaiSetting.provider') || '';
     var currentModel = localStorage.getItem('cxaiSetting.model') || '';
     var enabledModels = cxai_getEnabledModels();
-    var hasEnabledModels = enabledModels.length > 0;
 
     // 自动清理：移除已删除 provider 的残留条目（幽灵模型）
     var validKeys = [];
@@ -4534,7 +6128,7 @@ function cxai_renderModelSelectors() {
 
     // 辅助：检查 provider 是否有启用模型
     function providerHasEnabled(cp) {
-        if (!hasEnabledModels || !cp.models) return true;
+        if (!cp.models) return false;
         for (var m = 0; m < cp.models.length; m++) {
             if (enabledModels.indexOf(cp.id + ':' + cp.models[m]) !== -1) return true;
         }
@@ -4542,7 +6136,7 @@ function cxai_renderModelSelectors() {
     }
     // 辅助：获取 provider 的启用模型列表（按 modelPriority 排序）
     function getEnabledModelsOf(cp) {
-        if (!hasEnabledModels || !cp.models) return cp.models || [];
+        if (!cp.models) return [];
         var result = [];
         for (var m = 0; m < cp.models.length; m++) {
             if (enabledModels.indexOf(cp.id + ':' + cp.models[m]) !== -1) {
@@ -4657,6 +6251,7 @@ function cxai_renderModelSelectors() {
 
     // === 渲染模型重试优先级列表 ===
     cxai_renderPriorityList(currentProviderKey, currentModel);
+    cxai_refreshVisionConsent(document);
 }
 
 // 独立渲染主界面模型优先级列表（#1/#2），自动跳过已删除 provider 的残留项
@@ -4677,9 +6272,10 @@ function cxai_renderPriorityList(currentProviderKey, currentModel) {
         var shown = 0;
         for (var pj = 0; pj < priority.length; pj++) {
             var prioKey = priority[pj];
-            var parts = prioKey.split(':');
-            if (parts.length !== 2) continue;
-            var pId = parts[0], mName = parts[1];
+            var colon = prioKey.indexOf(':');
+            if (colon < 1) continue;
+            var pId = prioKey.slice(0, colon), mName = prioKey.slice(colon + 1);
+            if (!cxai_isModelEnabled(pId, mName)) continue;
             // 跳过已删除 provider 的残留项（providerMap 中不存在）
             if (!providerMap[pId]) continue;
             var pName = providerMap[pId].name;
@@ -5040,32 +6636,78 @@ function cxai_fetchModelList() {
 }
 
 
+var _cxaiQuestionLogEntries = new WeakSet();
+function cxai_logQuestion(value) {
+    var entry = { text: String(value == null ? '' : value) };
+    if (!_cxaiQuestionLogEntries) _cxaiQuestionLogEntries = new WeakSet();
+    _cxaiQuestionLogEntries.add(entry);
+    return entry;
+}
+
+function cxai_appendLogContent(target, value, doc) {
+    if (!value || typeof value !== 'object' || !_cxaiQuestionLogEntries || !_cxaiQuestionLogEntries.has(value)) {
+        target.textContent = String(value == null ? '' : value);
+        return;
+    }
+    var source = value.text;
+    var pattern = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    var cursor = 0, match;
+    while ((match = pattern.exec(source)) !== null) {
+        target.appendChild(doc.createTextNode(source.slice(cursor, match.index)));
+        var attr = match[0].match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i);
+        var src = attr ? (attr[1] || attr[2] || attr[3] || '') : '';
+        var allowed = false;
+        try {
+            if (/^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(src)) allowed = src.length < 4 * 1024 * 1024;
+            else {
+                var url = new URL(src, doc.baseURI || window.location.href);
+                allowed = Boolean(src) && (url.protocol === 'https:' || url.protocol === 'http:');
+                if (allowed) src = url.href;
+            }
+        } catch (_) {}
+        if (allowed) {
+            var image = doc.createElement('img');
+            image.src = src;
+            image.alt = '题目图片';
+            image.style.maxWidth = '100%';
+            image.referrerPolicy = 'no-referrer';
+            target.appendChild(image);
+        } else target.appendChild(doc.createTextNode('[图片地址不可用]'));
+        cursor = pattern.lastIndex;
+    }
+    target.appendChild(doc.createTextNode(source.slice(cursor)));
+}
+
 function cxai_logger(str, color) {
-    var _time = new Date().toLocaleTimeString()
-    var c = _cxaiLogColorMap[color] || color || '#334155'
-    var timeStr = _time;
+    var _time = new Date().toLocaleTimeString();
+    var c = _cxaiLogColorMap[color] || color || '#334155';
     var colorClass = '';
     if (color === 'success' || c === '#34c759') colorClass = 'success';
     else if (color === 'warn' || c === '#ff9500') colorClass = 'warn';
     else if (color === 'error' || c === '#ff3b30') colorClass = 'error';
     else if (color === 'info' || c === '#5ac8fa') colorClass = 'info';
-    var lineHtml = '<span class="cxai-log-time">' + timeStr + '</span><span class="cxai-log-msg ' + colorClass + '">' + str + '</span>';
-    // 始终写入 top.document，确保 iframe 内的日志也能显示在主面板
     var _doc;
     try { _doc = top.document; } catch (_) { _doc = document; }
-    // 返回原生 DOM 元素（而非 jQuery 对象），避免跨 document 的 jQuery 上下文错配
     var lineEl = null;
     try {
         var logPanel = _doc.getElementById('cxai-log-panel');
         if (logPanel) {
             lineEl = _doc.createElement('div');
             lineEl.className = 'cxai-log-line';
-            lineEl.innerHTML = lineHtml;
+            var timeEl = _doc.createElement('span');
+            timeEl.className = 'cxai-log-time';
+            timeEl.textContent = _time;
+            var messageEl = _doc.createElement('span');
+            messageEl.className = 'cxai-log-msg ' + colorClass;
+            messageEl.style.color = c;
+            cxai_appendLogContent(messageEl, str, _doc);
+            lineEl.appendChild(timeEl);
+            lineEl.appendChild(messageEl);
             logPanel.appendChild(lineEl);
-            while (logPanel.children.length > 50) { logPanel.removeChild(logPanel.firstChild); }
+            while (logPanel.children.length > 50) logPanel.removeChild(logPanel.firstChild);
             logPanel.scrollTop = logPanel.scrollHeight;
         }
-    } catch (_) { /* empty */ }
+    } catch (_) {}
     return lineEl;
 }
 
@@ -5136,21 +6778,17 @@ function cxai_getStr(str, start, end) {
 }
 
 
-function cxai_getTaskParams() {
+function cxai_getTaskParams(doc) {
     try {
-        var _iframeScripts = _d.scripts,
-            _p = null;
-        for (let i = 0; i < _iframeScripts.length; i++) {
-            if (_iframeScripts[i].innerHTML.indexOf('mArg = "";') != -1 && _iframeScripts[i].innerHTML.indexOf('==UserScript==') == -1) {
-                _p = cxai_getStr(_iframeScripts[i].innerHTML.replace(/\s/g, ""), 'try{mArg=', ';}catch');
-                return _p
-            }
+        var scripts = (doc || _d).scripts;
+        for (var i = 0; i < scripts.length; i++) {
+            var code = scripts[i].textContent || scripts[i].innerHTML || '';
+            if (!/\bmArg\s*=\s*["']{2}\s*;/.test(code) || code.indexOf('==UserScript==') !== -1) continue;
+            var match = code.match(/\btry\s*\{\s*mArg\s*=\s*([\s\S]*?);\s*\}\s*catch\b/);
+            if (match) return match[1].trim();
         }
-        return _p
-    } catch (e) {
-        return null
-    }
-
+    } catch (_) {}
+    return null;
 }
 
 
@@ -5193,89 +6831,291 @@ function cxai_clickFirstUnfinishedChapter() {
 }
 
 
-function cxai_toNext() {
-    cxai_refreshCourseList().then((res) => {
+var _cxaiStudyNavigationTimer = _cxaiStudyNavigationTimer || null;
+var _cxaiStudyNavigationRequest = _cxaiStudyNavigationRequest || null;
+var _cxaiStudyChapterConfirmation = _cxaiStudyChapterConfirmation || null;
+var _cxaiChapterDraftLeave = null;
+function cxai_studyChapterKey(route) {
+    if (!route) return '';
+    try {
+        var page = new URL(route.topHref), values = {};
+        [route.cardsHref, route.topHref].forEach(function (href) {
+            if (!href) return;
+            new URL(href, page).searchParams.forEach(function (value, key) {
+                key = key.toLowerCase();
+                if (!values[key]) values[key] = value;
+            });
+        });
+        var chapter = values.knowledgeid || values.chapterid;
+        if (!values.courseid || !values.clazzid || !chapter) return '';
+        return JSON.stringify([page.origin, page.pathname, values.courseid, values.clazzid, chapter, values.cpi || '']);
+    } catch (_) { return ''; }
+}
+function cxai_recordChapterDraft(route, task) {
+    _cxaiChapterDraftLeave = { route: route,
+        inventory: typeof _cxaiCardsQueueInventory === 'undefined' ? null : _cxaiCardsQueueInventory };
+    var key = cxai_studyChapterKey(route), root = route && route.topDoc && route.topDoc.documentElement;
+    var ids = cxai_taskIdentityValues(task);
+    if (!key || !ids.length || !root || typeof root.setAttribute !== 'function') return;
+    try { root.setAttribute('data-cxai-draft-chapter', JSON.stringify({ key: key, tasks: ids })); } catch (_) {}
+}
+function cxai_hasSavedChapterDraft(route) {
+    var key = cxai_studyChapterKey(route), root = route && route.topDoc && route.topDoc.documentElement;
+    if (!key || !root || typeof root.getAttribute !== 'function') return false;
+    try {
+        var saved = JSON.parse(root.getAttribute('data-cxai-draft-chapter'));
+        return !!saved && saved.key === key && Array.isArray(saved.tasks) && saved.tasks.length > 0 &&
+            saved.tasks.every(function (id) { return typeof id === 'string' && id.length > 0; });
+    } catch (_) { return false; }
+}
+function cxai_clearChapterDraftLeave() {
+    _cxaiChapterDraftLeave = null;
+    try {
+        var root = top.document.documentElement;
+        if (root && typeof root.removeAttribute === 'function') root.removeAttribute('data-cxai-draft-chapter');
+    } catch (_) {}
+}
+function cxai_isStudyNavigationEnabled() {
+    return typeof localStorage === 'undefined' || localStorage.getItem('cxaiSetting.courseAutoNavigate') !== 'false';
+}
+function cxai_stopStudyNavigation() {
+    if (_cxaiStudyChapterConfirmation) _cxaiStudyChapterConfirmation.cancel();
+    if (_cxaiStudyNavigationTimer != null) clearTimeout(_cxaiStudyNavigationTimer);
+    _cxaiStudyNavigationTimer = null;
+    var pending = _cxaiStudyNavigationRequest;
+    _cxaiStudyNavigationRequest = null;
+    if (pending && typeof pending.cancel === 'function') pending.cancel();
+}
+
+function cxai_resumeStudyNavigation() {
+    if (!cxai_isStudyNavigationEnabled() || cxai_isPaused() || cxai_getActiveTaskScope() ||
+        !cxai_mlist || cxai_mlist.length || !_cxaiCardsQueueRoute || _cxaiCardsQueueInventory == null) return;
+    var route = cxai_captureStudyRoute();
+    if (route.cards !== document) return;
+    var proof = { kind: 'queue', inventory: _cxaiCardsQueueInventory };
+    if (cxai_chapterCanNavigate(route, proof)) cxai_toNext(route, proof);
+}
+
+function cxai_canUseStudyControl(node) {
+    if (!node || node.isConnected === false || typeof node.click !== 'function' || node.hidden || node.disabled ||
+        (node.getClientRects && !node.getClientRects().length)) return false;
+    if (node.closest && node.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [disabled], .disabled, .is-disabled')) return false;
+    var win = node.ownerDocument && node.ownerDocument.defaultView;
+    if (!win || typeof win.getComputedStyle !== 'function') return true;
+    var style = win.getComputedStyle(node);
+    return style.display !== 'none' && !/^(hidden|collapse)$/.test(style.visibility) && style.pointerEvents !== 'none';
+}
+
+function cxai_findStudyPageNavigation(route) {
+    var docs = [route.topDoc, route.cards].filter(function (doc, index, all) {
+        return doc && all.indexOf(doc) === index;
+    });
+    var selectors = ['#prev_tab > li', '.prev_ul > li', '#prevTabBox > li'];
+    var hasTabs = false;
+    for (var d = 0; d < docs.length; d++) {
+        for (var i = 0; i < selectors.length; i++) {
+            var tabs = Array.from(docs[d].querySelectorAll(selectors[i]));
+            if (tabs.length) hasTabs = true;
+            var activeTabs = tabs.filter(function (node) {
+                return (node.classList.contains('active') || node.getAttribute('aria-selected') === 'true' ||
+                    node.getAttribute('aria-current') === 'page') && (!node.getClientRects || node.getClientRects().length > 0);
+            });
+            if (activeTabs.length !== 1) continue;
+            var active = activeTabs[0], activeIndex = tabs.indexOf(active), next = tabs[activeIndex + 1];
+            var target = null;
+            if (cxai_canUseStudyControl(next)) {
+                if (typeof next.onclick === 'function' || next.hasAttribute('onclick') ||
+                    /^(?:tab|option|button)$/.test(next.getAttribute('role') || '')) {
+                    target = next;
+                } else {
+                    var children = Array.from(next.querySelectorAll('a, button, [role="tab"], [role="button"]'))
+                        .filter(cxai_canUseStudyControl);
+                    if (children.length === 1) target = children[0];
+                }
+            }
+            return { active: active, activeIndex: activeIndex, total: tabs.length, hasNext: Boolean(next),
+                target: target || (next && cxai_findExplicitStudyNextPage(docs).target) || null };
+        }
+    }
+    for (var j = 0; j < docs.length; j++) {
+        var current = docs[j].querySelector('span.currents');
+        if (!current || (current.getClientRects && !current.getClientRects().length)) continue;
+        var siblings = Array.from(current.parentElement.children).filter(function (node) { return node.tagName === 'SPAN'; });
+        var pos = siblings.indexOf(current);
+        if (pos < 0) continue;
+        var more = pos + 1 < siblings.length;
+        return { active: current, activeIndex: pos, total: siblings.length, hasNext: more,
+            target: more ? cxai_findExplicitStudyNextPage(docs).target : null };
+    }
+    if (hasTabs) return { uncertain: true };
+    var explicit = cxai_findExplicitStudyNextPage(docs);
+    if (explicit.found) return { active: explicit.target, activeIndex: -1, total: 0, hasNext: true, target: explicit.target };
+    return null;
+}
+
+function cxai_studyControlLabel(node, labels) {
+    return [node.textContent, node.getAttribute('aria-label'), node.getAttribute('title')].some(function (value) {
+        return labels.indexOf(String(value || '').trim()) !== -1;
+    });
+}
+
+function cxai_findExplicitStudyNextPage(docs) {
+    var usable = [], found = false;
+    docs.forEach(function (doc) {
+        Array.from(doc.querySelectorAll('.prev_next.next, a[rel="next"], [aria-label="下一页"], [title="下一页"], button, a, [role="button"]'))
+            .forEach(function (node) {
+                if (!cxai_studyControlLabel(node, ['下一页']) ||
+                    node.closest && node.closest('form, .CeYan, .questionLi, #cxai-float-root')) return;
+                found = true;
+                if (node.id !== 'prevNextFocusNext' && !cxai_studyControlLabel(node, ['下一节', '下一章']) &&
+                    cxai_canUseStudyControl(node)) usable.push(node);
+            });
+    });
+    return { found: found, target: usable.length === 1 ? usable[0] : null };
+}
+
+function cxai_findStudyChapterConfirmation(doc) {
+    if (!doc) return null;
+    var candidates = [];
+    Array.from(doc.querySelectorAll('.maskDiv.jobFinishTip, #jobFinishTip')).forEach(function (root) {
+        if (!cxai_canUseStudyControl(root)) return;
+        var prompt = root.querySelector('.jobLimitTip, .con03 > p');
+        if (!prompt || !/^当前章节还有任务点未完成[，,]是否去完成[？?]?$/.test(String(prompt.textContent || '').replace(/\s+/g, ''))) return;
+        var buttons = Array.from(root.querySelectorAll('a.nextChapter, button.nextChapter, [role="button"].nextChapter'))
+            .filter(function (node) { return cxai_canUseStudyControl(node) && cxai_studyControlLabel(node, ['下一节']) &&
+                !(node.closest && node.closest('form')); });
+        if (buttons.length === 1 && candidates.indexOf(buttons[0]) === -1) candidates.push(buttons[0]);
+    });
+    return candidates.length === 1 ? candidates[0] : null;
+}
+
+function cxai_canConfirmStudyChapterLeave(route, proof) {
+    if (!proof || proof.kind !== 'queue') return false;
+    if (localStorage.getItem('cxaiSetting.searchEnabled') === 'false') return true;
+    return localStorage.getItem('cxaiSetting.sub') !== 'true' && (
+        !!_cxaiChapterDraftLeave && _cxaiChapterDraftLeave.inventory === proof.inventory &&
+            cxai_sameStudyRoute(_cxaiChapterDraftLeave.route, route) || cxai_hasSavedChapterDraft(route));
+}
+
+function cxai_waitStudyChapterConfirmation(route, proof) {
+    if (_cxaiStudyChapterConfirmation) _cxaiStudyChapterConfirmation.cancel();
+    if (!cxai_canConfirmStudyChapterLeave(route, proof) ||
+        !cxai_isStudyNavigationEnabled() || cxai_isPaused()) return null;
+    var epoch = _cxaiTaskNavigationEpoch, page = cxai_findStudyPageNavigation(route);
+    var deadline = Date.now() + 8000, timer = null, open = true;
+    var win = route.topDoc && route.topDoc.defaultView;
+    var waiter = { cancel: cancel };
+    function cancel() {
+        if (!open) return;
+        open = false;
+        if (timer !== null) clearTimeout(timer);
+        if (win && win.removeEventListener) win.removeEventListener('pagehide', cancel);
+        if (_cxaiStudyChapterConfirmation === waiter) _cxaiStudyChapterConfirmation = null;
+    }
+    function check() {
+        timer = null;
+        if (!open) return;
+        if (epoch !== _cxaiTaskNavigationEpoch || cxai_isPaused() || !cxai_isStudyNavigationEnabled() ||
+            !cxai_canConfirmStudyChapterLeave(route, proof) || !cxai_chapterCanNavigate(route, proof)) { cancel(); return; }
+        var latest = cxai_findStudyPageNavigation(route);
+        if (page ? !latest || latest.uncertain || latest.active !== page.active || latest.activeIndex !== page.activeIndex ||
+            latest.total !== page.total || latest.hasNext !== page.hasNext : latest) { cancel(); return; }
+        var target = cxai_findStudyChapterConfirmation(route.topDoc);
+        if (target) {
+            cancel();
+            cxai_logger(localStorage.getItem('cxaiSetting.searchEnabled') !== 'false' ?
+                '草稿已保存，确认进入下一节；未提交测验' : '已确认略过未完成测验，进入下一节；未提交测验', 'blue');
+            target.click();
+            return;
+        }
+        if (Date.now() >= deadline) { cancel(); return; }
+        timer = setTimeout(check, 150);
+    }
+    _cxaiStudyChapterConfirmation = waiter;
+    if (win && win.addEventListener) win.addEventListener('pagehide', cancel);
+    timer = setTimeout(check, 0);
+    return waiter;
+}
+
+function cxai_scheduleStudyNavigation(navigate, delay, route, proof) {
+    if (_cxaiStudyNavigationTimer != null || cxai_isPaused() || !cxai_isStudyNavigationEnabled()) return;
+    route = route || cxai_captureStudyRoute();
+    var epoch = _cxaiTaskNavigationEpoch;
+    var timer = setTimeout(function () {
+        if (_cxaiStudyNavigationTimer !== timer) return;
+        _cxaiStudyNavigationTimer = null;
+        if (epoch === _cxaiTaskNavigationEpoch && !cxai_isPaused() && cxai_isStudyNavigationEnabled() && cxai_chapterCanNavigate(route, proof)) navigate();
+    }, delay || 0);
+    _cxaiStudyNavigationTimer = timer;
+}
+function cxai_toNext(route, proof) {
+    if (cxai_isPaused() || _cxaiStudyNavigationTimer != null || _cxaiStudyNavigationRequest) return;
+    route = route || cxai_captureStudyRoute();
+    if (!cxai_chapterCanNavigate(route, proof)) return;
+    if (!cxai_isStudyNavigationEnabled()) {
+        cxai_logger('课程自动翻页已关闭，保留当前页面', 'gray');
+        return;
+    }
+    function scheduleNextPage(sub) {
+        cxai_logger(sub.total ? '本课时还有下一页（' + (sub.activeIndex + 1) + '/' + sub.total + '）' : '本课时还有下一页', 'blue');
+        cxai_scheduleStudyNavigation(function () {
+            var latest = cxai_findStudyPageNavigation(route);
+            if (!latest || latest.activeIndex !== sub.activeIndex || !latest.hasNext ||
+                (sub.activeIndex >= 0 ? latest.active !== sub.active : sub.active && latest.active !== sub.active)) return;
+            if (!latest.target) {
+                cxai_logger('未找到可用的课时页签，请手动打开课时内的下一页；未暂停其他任务', 'orange');
+                return;
+            }
+            latest.target.click();
+        }, 5000, route, proof);
+    }
+    var sub = cxai_findStudyPageNavigation(route);
+    if (sub && sub.uncertain) {
+        cxai_logger('无法确认当前课时页签，未自动跳到下一节', 'orange');
+        return;
+    }
+    if (sub && sub.hasNext) { scheduleNextPage(sub); return; }
+    var epoch = _cxaiTaskNavigationEpoch, request = cxai_refreshCourseList();
+    _cxaiStudyNavigationRequest = request;
+    function samePage() {
+        var latest = cxai_findStudyPageNavigation(route);
+        return sub ? !!latest && latest.active === sub.active && latest.activeIndex === sub.activeIndex &&
+            latest.total === sub.total && latest.hasNext === sub.hasNext : !latest;
+    }
+    function current() {
+        return _cxaiStudyNavigationRequest === request && epoch === _cxaiTaskNavigationEpoch &&
+            !cxai_isPaused() && cxai_isStudyNavigationEnabled() && cxai_chapterCanNavigate(route, proof) && samePage();
+    }
+    function retrySamePage() {
+        if (samePage()) cxai_toNext(route, proof);
+    }
+    request.then((res) => {
+        if (!current()) return;
         if (!res) {
             cxai_logger('课程列表为空，5秒后重试', 'red')
-            setTimeout(cxai_toNext, 5000)
+            cxai_scheduleStudyNavigation(retrySamePage, 5000, route, proof)
             return
         }
 
-        // 检测当前课时是否还有未完成的页面（兼容多种 DOM 结构）
-        // 返回 { activeIndex, total, hasNext, tabs } 或 null
-        function detectSubTabPosition() {
-            try {
-                // 兼容现代版（.prev_ul）、旧版（#prev_tab）、备用版（#prevTabBox）
-                var selectors = ['#prev_tab > li', '.prev_ul > li', '#prevTabBox > li'];
-                for (var i = 0; i < selectors.length; i++) {
-                    var nodes = top.document.querySelectorAll(selectors[i]);
-                    if (!nodes || nodes.length === 0) continue;
-                    var tabs = Array.prototype.slice.call(nodes);
-                    var activeIdx = -1;
-                    for (var j = 0; j < tabs.length; j++) {
-                        if (tabs[j].classList && tabs[j].classList.contains('active')) {
-                            activeIdx = j;
-                            break;
-                        }
-                    }
-                    if (activeIdx === -1) continue;
-                    return {
-                        activeIndex: activeIdx,
-                        total: tabs.length,
-                        hasNext: activeIdx < tabs.length - 1,
-                        tabs: tabs
-                    };
-                }
-                // 兼容风格：span.currents ~ span（当前页指示器后还有兄弟节点表示存在下一页）
-                var currents = top.document.querySelector('span.currents');
-                if (currents) {
-                    var nextSibs = [];
-                    var sib = currents.nextElementSibling;
-                    while (sib) {
-                        if (sib.tagName === 'SPAN') nextSibs.push(sib);
-                        sib = sib.nextElementSibling;
-                    }
-                    if (nextSibs.length > 0) {
-                        return { activeIndex: 0, total: nextSibs.length + 1, hasNext: true, tabs: null };
-                    }
-                }
-            } catch (e) { /* ignore */ }
-            return null;
-        }
-
-        // 点击章节内 “下一页” 按钮（仅在当前课时尚有页面时使用，避免误跳到下一章节）
-        function clickNextPageBtn() {
-            try { var nextBtn = top.document.querySelector('#mainid > .prev_next.next') } catch (_) { return false }
-            if (nextBtn) { nextBtn.click(); return true }
-            return false
-        }
-
-        // 点击 "下一章节" 按钮：优先尝试章节内的"下一页/下一节"统一按钮，
-        // 找不到时再退回 #prevNextFocusNext（仅用于章节级跳转）
+        // “下一节”只用于课时页签已走完的情况。
         function clickNextChapterBtn() {
-            try { var nextBtn = top.document.querySelector('#mainid > .prev_next.next') } catch (_) { nextBtn = null }
-            if (nextBtn) { nextBtn.click(); return true }
-            try { var focusBtn = top.document.querySelector('#prevNextFocusNext') } catch (_) { focusBtn = null }
-            if (focusBtn) { focusBtn.click(); return true }
-            return false
-        }
-
-        // 优先级 1：当前课时若仍有未完成的页面，先切换到下一页，避免漏刷
-        var sub = detectSubTabPosition()
-        if (sub && sub.hasNext) {
-            cxai_logger('当前课时存在未完成页面（' + (sub.activeIndex + 1) + '/' + sub.total + '），准备切换到下一页', 'blue')
-            setTimeout(() => {
-                if (!clickNextPageBtn()) {
-                    cxai_logger('未找到本课时下一页按钮，回退到下一章节跳转', 'orange')
-                    clickNextChapterBtn()
-                }
-            }, 5000)
-            return
+            if (cxai_isPaused() || epoch !== _cxaiTaskNavigationEpoch ||
+                !cxai_chapterCanNavigate(route, proof) || !samePage()) return false;
+            var focusBtn = route.topDoc && route.topDoc.querySelector('#prevNextFocusNext');
+            if (!cxai_canUseStudyControl(focusBtn)) {
+                focusBtn = route.topDoc && route.topDoc.querySelector('#mainid > .prev_next.next');
+            }
+            if (!cxai_canUseStudyControl(focusBtn) || cxai_studyControlLabel(focusBtn, ['下一页', '下一题']) ||
+                (focusBtn.id !== 'prevNextFocusNext' && !cxai_studyControlLabel(focusBtn, ['下一节', '下一章']))) return false;
+            var confirmation = cxai_waitStudyChapterConfirmation(route, proof);
+            try { focusBtn.click(); }
+            catch (error) { if (confirmation) confirmation.cancel(); throw error; }
+            return true;
         }
 
         if (cxaiCfg.review || !cxaiCfg.work) {
             cxai_logger('本课时已无未完成页面，准备切换到下一章节', 'blue')
-            setTimeout(() => { clickNextChapterBtn() }, 5000)
+            cxai_scheduleStudyNavigation(() => { clickNextChapterBtn() }, 5000, route, proof)
             return
         }
         let _t = []
@@ -5283,7 +7123,7 @@ function cxai_toNext() {
             let curid = $(t).find('.posCatalog_select').attr('id'),
                 status = $(t).find('.prevHoverTips').text(),
                 name = $(t).find('.posCatalog_name').attr('title');
-            if (curid.indexOf('cur') != -1) {
+            if (curid && curid.indexOf('cur') != -1) {
                 _t.push({ 'curid': curid, 'status': status, 'name': name })
             }
         })
@@ -5293,27 +7133,16 @@ function cxai_toNext() {
             catch (_) { return null; }
         })();
         let _curIndex = _t.findIndex((item) => item['curid'] == _curChaterId)
-        // 找不到当前章节时从列表头开始，避免 _t[-1] 取到 undefined 后崩溃
-        if (_curIndex < 0) _curIndex = 0
+        if (_curIndex < 0) {
+            cxai_logger('课程目录未识别当前章节，未自动切换到下一节', 'orange');
+            return;
+        }
         for (_curIndex; _curIndex < _t.length - 1; _curIndex++) {
-            // 当前章节仍标记为待完成，但章节内已无更多页面（hasNext=false 已在前面判定过）
-            // 此分支保留作为兜底：万一 detectSubTabPosition 漏检，仍尝试调用一次
-            if (_t[_curIndex]['status'].indexOf('待完成') != -1) {
-                var subAgain = detectSubTabPosition()
-                if (subAgain && subAgain.hasNext) {
-                    cxai_logger('兜底检测到本课时仍有未完成页面（' + (subAgain.activeIndex + 1) + '/' + subAgain.total + '），切换到下一页', 'blue')
-                    setTimeout(() => {
-                        if (!clickNextPageBtn()) clickNextChapterBtn()
-                    }, 5000)
-                    return
-                }
-            }
             let t = _t[_curIndex + 1]
             if (t['status'].indexOf('待完成') != -1) {
-                setTimeout(() => {
-                    clickNextChapterBtn()
-                    cxai_showBox()
-                }, 5000)
+                cxai_scheduleStudyNavigation(() => {
+                    if (clickNextChapterBtn()) cxai_showBox()
+                }, 5000, route, proof)
                 return
             } else if (t['status'].indexOf('闯关') != -1) {
                 cxai_logger('当前为闯关模式，存在未完成任务点，脚本已暂停运行，请手动完成并点击下一章节', 'red')
@@ -5327,103 +7156,83 @@ function cxai_toNext() {
         }
         cxai_logger('此课程处理完毕', 'green')
     }).catch((err) => {
+        if (!current()) return;
         cxai_logger('获取课程列表失败: ' + (err && err.message || err || '未知错误') + '，5秒后重试', 'red')
-        setTimeout(cxai_toNext, 5000)
-    })
+        cxai_scheduleStudyNavigation(retrySamePage, 5000, route, proof)
+    }).finally(function () { if (_cxaiStudyNavigationRequest === request) _cxaiStudyNavigationRequest = null; });
 }
 
 
 function cxai_missonStart() {
-    cxai_showBox()
-    if (!cxai_mlist || cxai_mlist.length <= 0) {
-        cxai_logger('此页面任务处理完毕，准备跳转页面', 'green')
-        return cxai_toNext()
+    if (cxai_isPaused() || _cxaiTaskAdvanceTimer != null || cxai_getActiveTaskScope()) return;
+    var route = cxai_captureStudyRoute();
+    if (!_cxaiCardsQueueRoute || !cxai_sameStudyRoute(_cxaiCardsQueueRoute, route)) return;
+    cxai_showBox();
+    if (!cxai_mlist || !cxai_mlist.length) {
+        cxai_logger('当前页队列已处理，准备切换页面', 'blue');
+        cxai_toNext(route, { kind: 'queue', inventory: _cxaiCardsQueueInventory });
+        return;
     }
-    let _type = cxai_mlist[0]['type'],
-        _dom = _domList[0],
-        _task = cxai_mlist[0];
-    if (_type === undefined) {
-        _type = cxai_mlist[0]['property']["module"]
+    var task = cxai_mlist[0], dom = _domList[0], type = cxai_taskModuleType(task);
+    if (type === 'workid' && localStorage.getItem('cxaiSetting.searchEnabled') === 'false') {
+        cxai_missonWork(dom, task);
+        return;
     }
-    switch (_type) {
-        case "knowledgeGraph":
-        case "knowledge_graph":
-            cxai_logger('开始处理知识图谱', 'purple')
-            cxai_missonKnowledgeGraph(_dom, _task)
-            break
-        case "video":
-            if (cxai_mlist[0]['property']['module'] === 'insertvideo') {
-                cxai_logger('开始处理视频', 'purple')
-                cxai_missonVideo(_dom, _task)
-                break
-            } else if (cxai_mlist[0]['property']['module'] === 'insertaudio') {
-                cxai_logger('开始处理音频', 'purple')
-                cxai_missonVideo(_dom, _task)
-                break
-            } else if (cxai_mlist[0]['property']['module'] === 'knowledgeGraph' || cxai_mlist[0]['property']['module'] === 'knowledge_graph') {
-                cxai_logger('开始处理知识图谱', 'purple')
-                cxai_missonKnowledgeGraph(_dom, _task)
-                break
-            } else {
-                cxai_logger('未知类型任务，请联系作者，跳过', 'red')
-                cxai_switchMission()
-                break
+    var ignorable = ['insertimage', 'insertanswerquestion', 'insertshare', 'insertquestion', 'insertdiscuss', 'insertsubject'].indexOf(type) >= 0;
+    if (dom && dom._cxaiTaskCompleted || ignorable) {
+        cxai_switchMission(task, cxai_createTaskScope(task, dom));
+        return;
+    }
+    if ((!dom || dom._cxaiTaskMissing) && type !== 'knowledgeGraph' && type !== 'knowledge_graph') {
+        cxai_logger('无法按任务 ID 唯一定位当前附件，已保留任务并暂停', 'red');
+        cxai_setPaused(true);
+        return;
+    }
+    switch (type) {
+        case 'knowledgeGraph':
+        case 'knowledge_graph': cxai_missonKnowledgeGraph(dom, task); return;
+        case 'insertvideo':
+        case 'insertaudio':
+        case 'video':
+            if (task.property && /^(?:insertvideo|insertaudio)$/.test(task.property.module)) {
+                cxai_missonVideo(dom, task);
+                return;
             }
-        case "workid":
-            cxai_logger('开始处理测验', 'purple')
-            cxai_missonWork(_dom, _task)
-            break
-        case "document":
-            cxai_logger('开始处理文档', 'purple')
-            cxai_missonDoucument(_dom, _task)
-            break
-        case "read":
-            cxai_logger('开始处理阅读', 'purple')
-            cxai_missonRead(_dom, _task)
-            break
-        case "insertbook":
-            cxai_logger('开始处理读书', 'purple')
-            cxai_missonBook(_dom, _task)
-            break
-        default: {
-            // 无需处理或不算任务点的占位类型：图片、答疑、分享、外链题库等
-            let GarbageTasks = ['insertimage', 'insertanswerquestion', 'insertshare', 'insertquestion', 'insertdiscuss', 'insertsubject']
-            if (GarbageTasks.indexOf(_type) != -1) {
-                cxai_logger('发现无需处理任务（' + _type + '），跳过。', 'red')
-                cxai_switchMission()
-            } else {
-                cxai_logger('暂不支持处理此类型:' + _type + '，跳过。', 'red')
-                cxai_switchMission()
-            }
-        }
+            break;
+        case 'workid': cxai_missonWork(dom, task); return;
+        case 'document': cxai_missonDoucument(dom, task); return;
+        case 'read': cxai_missonRead(dom, task); return;
+        case 'insertbook': cxai_missonBook(dom, task); return;
     }
+    cxai_logger('不支持的任务类型：' + (type || '未知') + '，已保留任务并暂停', 'orange');
+    cxai_setPaused(true);
 }
 
-
-function cxai_switchMission() {
-    cxai_mlist.splice(0, 1)
-    _domList.splice(0, 1)
-    setTimeout(cxai_missonStart, 5000)
+function cxai_switchMission(expectedTask, scope) {
+    if (!scope || scope.task !== expectedTask || !scope.active() || !cxai_mlist ||
+        cxai_mlist[0] !== expectedTask || !_domList) return false;
+    var route = scope.route;
+    scope.cancel('finished');
+    cxai_mlist.shift();
+    _domList.shift();
+    cxai_scheduleTaskAdvance(route, cxai_mlist[0] || null);
+    return true;
 }
-
 
 function cxai_refreshCourseList() {
-    let _p = cxai_parseUrlParams()
-    return new Promise((resolve, reject) => {
-        $.ajax({
-            url: _l.protocol + '//' + _l.host + '/mycourse/studentstudycourselist?courseId=' + _p['courseid'] + '&chapterId=' + _p['knowledgeid'] + '&clazzid=' + _p['clazzid'] + '&mooc2=1',
+    var params = cxai_parseUrlParams(), xhr;
+    var promise = new Promise(function (resolve, reject) {
+        xhr = $.ajax({
+            url: _l.protocol + '//' + _l.host + '/mycourse/studentstudycourselist',
             type: 'GET',
-            dataType: 'html',
-            success: function (res) {
-                resolve(res)
-            },
-            error: function (xhr, status, err) {
-                cxai_logger('课程列表刷新失败: ' + (status || err || '未知错误'), 'red')
-                reject(err || new Error(status))
-            }
-        })
-    })
-
+            data: { courseId: params.courseid, chapterId: params.knowledgeid, clazzid: params.clazzid, mooc2: 1 },
+            dataType: 'html', timeout: 15000,
+            success: resolve,
+            error: function (_xhr, status, error) { reject(error || new Error(status)); }
+        });
+    });
+    promise.cancel = function () { if (xhr && typeof xhr.abort === 'function') { try { xhr.abort(); } catch (_) {} } };
+    return promise;
 }
 
 
@@ -5433,124 +7242,101 @@ function cxai_refreshCourseList() {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function cxai_missonVideo(dom, obj) {
-    const { isPassed, otherInfo, property } = obj;
-    const { _jobid: jobId, name, objectid: objectId, module } = property;
-
-    // 同一函数处理视频与音频两种任务，按 module 区分日志/开关
-    const isAudioTask = module === 'insertaudio';
-    const taskLabel = isAudioTask ? '音频' : '视频';
-
-    if (cxai_isPaused()) {
-        if (!_cxaiPauseMsgShown) { cxai_logger('⏸ 刷课任务已暂停，5 秒后重试...', 'warn'); _cxaiPauseMsgShown = true; }
-        setTimeout(() => { cxai_missonVideo(dom, obj) }, 5000);
+    var scope = cxai_createTaskScope(obj, dom);
+    if (!scope.active()) return;
+    var property = obj.property || {};
+    var audio = property.module === 'insertaudio', label = audio ? '音频' : '视频';
+    var name = property.name || label, target = dom && dom[0], startedAt = Date.now();
+    if (audio ? !cxaiCfg.audio : !cxaiCfg.video) {
+        cxai_logger('已按设置跳过' + label + '任务', 'gray');
+        scope.timeout(function () { cxai_switchMission(obj, scope); }, 3000);
         return;
     }
-
-    if (isAudioTask ? !cxaiCfg.audio : !cxaiCfg.video) {
-        cxai_logger(`用户设置不处理${taskLabel}任务，准备开始下一个任务。`, 'red');
-        return setTimeout(cxai_switchMission, 3000);
+    if (!cxaiCfg.review && cxai_taskIsAlreadyComplete(obj)) {
+        cxai_logger(label + '：' + name + '已完成', 'gray');
+        cxai_switchMission(obj, scope);
+        return;
     }
-
-    if (!cxaiCfg.review && isPassed === true) {
-        cxai_logger(`${taskLabel}：${name} 检测已完成，准备处理下一个任务`, 'green');
-        return cxai_switchMission();
+    function retain(reason) {
+        if (!scope.active()) return;
+        cxai_logger(label + '：' + name + '，' + reason + '；已保留当前任务', 'orange');
+        cxai_setPaused(true);
+        scope.cancel('waiting_for_user');
     }
-
-    // 使用传入的 dom 参数查找相关的 iframe，而不是搜索整个文档
-    let target = dom.length > 0 ? dom[0] : null;
-    let mediaType = isAudioTask ? 'audio' : 'video'; // 按任务类型预设，循环里再以 DOM 为准
-
-    if (!target) {
-        cxai_logger(`未找到${taskLabel} iframe，3 秒后重试……`, 'orange');
-        return setTimeout(() => cxai_missonVideo(dom, obj), 3000);
-    }
-
-    cxai_logger(`处理${taskLabel}：${name}，正在解析`);
-    let executed = false;
-    const doc = (function () {
-        try { return target.contentDocument || (target.contentWindow && target.contentWindow.document); }
-        catch (_) { return null; }
-    })();
-
-    if (!doc) {
-        cxai_logger(`未找到${taskLabel} iframe 内容，3 秒后重试……`, 'orange');
-        return setTimeout(() => cxai_missonVideo(dom, obj), 3000);
-    }
-
-    const intervalId = setInterval(() => {
-        let media = doc.querySelector('video');
-        if (!media) {
-            media = doc.querySelector('audio');
-            mediaType = 'audio';
+    function waitForMedia() {
+        if (!scope.active()) return;
+        var doc = cxai_studyFrameDocument(target), media;
+        try { media = doc && doc.querySelector(audio ? 'audio, video' : 'video, audio'); } catch (_) {}
+        if (!doc || !media) {
+            if (Date.now() - startedAt < 15000) scope.timeout(waitForMedia, 500);
+            else retain('未找到可播放的媒体');
+            return;
         }
-
-        if (media && !executed) {
-            executed = true;
-            clearInterval(intervalId);
-
-            // 计算最终倍速：优先用户设置；若超星禁用了倍速菜单则强制 1×
-            const userRate = cxai_getRate();
-            const rateDisabled = mediaType === 'video' && cxai_isPlaybackRateDisabled(doc);
-            const finalRate = rateDisabled ? 1 : userRate;
-            if (rateDisabled && userRate > 1) {
-                cxai_logger(`${name} 超星禁用了此视频的倍速菜单，已回退至 1×（强行倍速会被清空进度）`, 'orange');
-            } else if (userRate > 1) {
-                cxai_logger(`已开启倍速：${userRate}×（高倍速可能被超星判定异常）`, 'orange');
+        var ending = false, playRequested = false, disposed = false;
+        function play() {
+            if (!scope.active() || disposed || ending || playRequested || media.ended || media.paused === false) return;
+            playRequested = true;
+            try {
+                Promise.resolve(media.play()).then(function () { playRequested = false; }, function () {
+                    playRequested = false;
+                    if (!disposed && scope.active()) retain('浏览器未允许自动播放，请手动播放后继续');
+                });
+            } catch (_) {
+                playRequested = false;
+                retain('无法启动媒体，请手动播放后继续');
             }
-
-            cxai_logger(`${name} - ${mediaType} 播放成功，开始控制播放（${finalRate}×）`);
-            media.pause();
-            media.muted = true;
-            cxai_hookMediaRate(media, finalRate);
-            media.play();
-
-            // 防止暂停的通用恢复函数
-            const resume = () => {
-                if (media.paused) {
-                    media.play();
-                }
-            };
-
-            media.addEventListener('pause', resume);
-            if (mediaType === 'video' && media.parentElement) {
-                media.parentElement.addEventListener('mouseleave', resume);
-            }
-
-            // 临近结尾自动恢复 1×（仅当当前为倍速）—— 避免任务点判定失败
-            let rateRestored = finalRate <= 1;
-            if (!rateRestored) {
-                const onTimeUpdate = () => {
-                    if (!rateRestored && isFinite(media.duration) && media.duration - media.currentTime < 10) {
-                        rateRestored = true;
-                        try { delete media.playbackRate; } catch (_) { /* empty */ }
-                        cxai_hookMediaRate(media, 1);
-                        media.removeEventListener('timeupdate', onTimeUpdate);
-                    }
-                };
-                media.addEventListener('timeupdate', onTimeUpdate);
-            }
-
-            // 检查视频弹题（定时器在 ended 时清理）
-            var videoQuizTimer = setInterval(function () {
-                if (cxai_handleVideoQuiz(doc)) {
-                    cxai_logger('视频弹题已处理', 'blue');
-                }
-            }, 5000);
-            media.addEventListener('ended', () => {
-                cxai_logger(`${name} - ${mediaType} 已播放完成`);
-                media.removeEventListener('pause', resume);
-                clearInterval(intervalId);
-                clearInterval(videoQuizTimer);
-                setTimeout(cxai_switchMission, 1000);
-            });
         }
-    }, 2500);
+        var priorMuted = media.muted, audioNode = String(media.tagName).toUpperCase() === 'AUDIO';
+        try { if (audioNode || !cxai_isPlaybackRateDisabled(doc)) media.playbackRate = cxai_getRate(); } catch (_) {}
+        try { media.muted = true; } catch (_) {}
+        function end() {
+            if (!scope.active() || disposed || ending || media.isConnected === false) return;
+            ending = true;
+            // Media 'ended' is not sufficient evidence for a graded task point.
+            var markedAt = Date.now();
+            function check() {
+                if (!scope.active() || disposed || media.isConnected === false) return;
+                var container;
+                try { container = target && target.closest && target.closest('.ans-attach-ct, .ans-job-ct'); } catch (_) {}
+                var done = cxai_taskIsAlreadyComplete(obj) || container && container.classList && container.classList.contains('ans-job-finished');
+                var graded = !!(container && container.classList && container.classList.contains('ans-job-ct')) ||
+                    ['job', 'jobid', 'jobId'].some(function (key) { return obj[key] != null; }) ||
+                    ['jobid', 'jobId', '_jobid'].some(function (key) { return property[key] != null; });
+                if (done || !graded) {
+                    cxai_logger(label + '：' + name + (done ? '已确认完成' : '已播放完毕'), 'green');
+                    cxai_switchMission(obj, scope);
+                } else if (Date.now() - markedAt < 8000) scope.timeout(check, 500);
+                else retain('播放已结束，平台尚未确认任务完成');
+            }
+            scope.timeout(check, 1000);
+        }
+        var stopEnded = scope.listen(media, 'ended', end);
+        var stopQuiz = scope.interval(function () {
+            if (!ending && media.isConnected !== false) cxai_handleVideoQuiz(doc, scope);
+        }, 5000);
+        var stopTargetCheck = scope.interval(function () {
+            if (media.isConnected === false) {
+                dispose();
+                startedAt = Date.now();
+                waitForMedia();
+            }
+        }, 750);
+        var unbindDispose = scope.onCleanup(dispose);
+        function dispose() {
+            if (disposed) return;
+            disposed = true;
+            unbindDispose(); stopEnded(); stopQuiz(); stopTargetCheck();
+            try { media.pause(); } catch (_) {}
+            try { media.muted = priorMuted; } catch (_) {}
+        }
+        if (media.ended) end(); else play();
+    }
+    waitForMedia();
 }
 
-
-
     // 视频弹题处理（）
-    function cxai_handleVideoQuiz(doc) {
+    function cxai_handleVideoQuiz(doc, taskScope) {
+        if (taskScope && !taskScope.active() || cxai_isPaused()) return false;
         var container = doc.querySelector('.ans-videoquiz');
         if (!container) return false;
         var submitBtn = doc.querySelector('#videoquiz-submit');
@@ -5570,11 +7356,20 @@ function cxai_missonVideo(dom, obj) {
         // 同一道弹题只允许一个在途请求：搜题耗时可能超过轮询间隔，防止重复请求/重复点选提交
         if (!window._cxaiVideoQuizInFlight) window._cxaiVideoQuizInFlight = {};
         if (window._cxaiVideoQuizInFlight[quizText]) return true;
-        window._cxaiVideoQuizInFlight[quizText] = true;
-        var _releaseQuiz = function () { window._cxaiVideoQuizInFlight[quizText] = false; };
+        var token = {};
+        window._cxaiVideoQuizInFlight[quizText] = token;
+        var unregisterQuiz = taskScope && taskScope.onCleanup(_releaseQuiz);
+        function _releaseQuiz() {
+            if (unregisterQuiz) unregisterQuiz();
+            if (window._cxaiVideoQuizInFlight[quizText] === token) delete window._cxaiVideoQuizInFlight[quizText];
+        }
+        function currentQuiz() {
+            return (!taskScope || taskScope.active()) && !cxai_isPaused() && container.isConnected !== false &&
+                doc.querySelector('.ans-videoquiz') === container;
+        }
         
         var optionNodes = Array.prototype.slice.call(container.querySelectorAll('.ans-videoquiz-opt label'));
-        if (optionNodes.length === 0) return false;
+        if (optionNodes.length === 0) { _releaseQuiz(); return false; }
         
         var optionTexts = optionNodes.map(function (label) {
             return (label.innerText || label.textContent || '').trim();
@@ -5594,16 +7389,14 @@ function cxai_missonVideo(dom, obj) {
         
         var prompt = cxai_buildPrompt({ type: typeName, question: question, options: optionTexts });
         cxai_getAnswer(isMultiple ? 1 : 0, prompt).then(function (agrs) {
+            if (!currentQuiz()) { _releaseQuiz(); return; }
             var matchedIndexes = [];
-            if (isMultiple) {
-                var parts = String(agrs).split('|');
-                parts.forEach(function (part) {
-                    var idx = optionTexts.findIndex(function (t) { return t === part.trim(); });
-                    if (idx >= 0) matchedIndexes.push(idx);
-                });
+            if (isJudge) {
+                var parsedJudge = cxai_parseJudgeAnswer(agrs);
+                var judgeIndex = parsedJudge === null ? -1 : cxai_findJudgeOptionIndex(optionTexts, parsedJudge === 'true');
+                if (judgeIndex >= 0) matchedIndexes = [judgeIndex];
             } else {
-                var idx = optionTexts.findIndex(function (t) { return t === String(agrs).trim(); });
-                if (idx >= 0) matchedIndexes.push(idx);
+                matchedIndexes = cxai_matchOptionIndexes(optionTexts, agrs, isMultiple);
             }
             
             if (matchedIndexes.length === 0) {
@@ -5616,16 +7409,38 @@ function cxai_missonVideo(dom, obj) {
                 return;
             }
 
-            matchedIndexes.forEach(function (idx) {
-                optionNodes[idx].click();
+            var directControls = cxai_optionControls(true);
+            var questionContext = cxai_captureQuestionContext(container);
+            directControls.silentStage = true;
+            directControls.context = {
+                meta: questionContext.meta,
+                check: function () {
+                    questionContext.check();
+                    if (typeof taskScope !== 'undefined' && taskScope && !taskScope.active()) {
+                        var staleQuiz = new Error('视频任务已切换');
+                        staleQuiz._cancelled = true;
+                        throw staleQuiz;
+                    }
+                }
+            };
+            return cxai_applyChoiceIndexes({ length: optionNodes.length, toArray: function () { return optionNodes; } }, matchedIndexes, isMultiple, directControls).then(function () {
+                try { directControls.context.check(); } catch (_) { _releaseQuiz(); return; }
+                if (doc.querySelector('.ans-videoquiz') !== container || doc.querySelector('#videoquiz-submit') !== submitBtn) {
+                    _releaseQuiz();
+                    return;
+                }
+                cxai_logger('视频弹题选项已核对', 'green');
+                submitBtn.click();
+                var closeBtn = container.querySelector('.ans-videoquiz-close, a[title=关闭]');
+                if (closeBtn) closeBtn.click();
+                _releaseQuiz();
+            }, function (error) {
+                _releaseQuiz();
+                if (!(error && (error._cancelled || error._paused))) cxai_logger('视频弹题选项未能核对，未执行提交', 'orange');
             });
-            cxai_logger('视频弹题已选择答案', 'green');
-            if (submitBtn) submitBtn.click();
-            var closeBtn = container.querySelector('.ans-videoquiz-close, a[title=关闭]');
-            if (closeBtn) closeBtn.click();
-            _releaseQuiz();
         }).catch(function (_e) {
-            // 暂停/题库失败/AI失败/垃圾答案：记录失败次数并关闭弹题，避免视频卡死在弹题层
+            if (!currentQuiz()) { _releaseQuiz(); return; }
+            // 只处理仍是当前媒体任务的弹题结果。
             cxai_logger('视频弹题搜题失败，跳过', 'orange');
             if (!window._cxaiFailedVideoQuizzes[quizText]) window._cxaiFailedVideoQuizzes[quizText] = 0;
             window._cxaiFailedVideoQuizzes[quizText]++;
@@ -5635,26 +7450,6 @@ function cxai_missonVideo(dom, obj) {
         });
         return true;
     }
-
-function cxai_hookMediaRate(media, rate) {
-    try { media.playbackRate = rate; } catch (_) { /* empty */ }
-    try {
-        Object.defineProperty(media, 'playbackRate', {
-            configurable: true,
-            get: function () { return rate; },
-            set: function () { /* 阻止外部改写 */ }
-        });
-    } catch (_) {
-        try {
-            media.addEventListener('ratechange', function () {
-                if (media.playbackRate !== rate) {
-                    try { media.playbackRate = rate; } catch (__) { /* empty */ }
-                }
-            });
-        } catch (___) { /* empty */ }
-    }
-}
-
 
 function cxai_isPlaybackRateDisabled(iframeDocument) {
     try {
@@ -5671,170 +7466,91 @@ function cxai_isPlaybackRateDisabled(iframeDocument) {
 //  书籍、文档、阅读类任务点处理
 // ═══════════════════════════════════════════════════════════════════════════════
 
-function cxai_missonBook(dom, obj) {
-    if (cxaiCfg.task) {
-        if (obj['jobid'] === undefined) {
-            cxai_logger("当前只处理任务点任务,跳过", 'red')
-            cxai_switchMission()
-            return
-        }
-    }
-    let jobId = obj['property']['jobid'],
-        name = obj['property']['bookname'],
-        jtoken = obj['jtoken'],
-        knowledgeId = _defaults['knowledgeid'],
-        courseId = _defaults['courseid'],
-        clazzId = _defaults['clazzId'];
-    if (obj['job'] === undefined) {
-        cxai_logger('读书：' + name + '检测已完成，准备执行下一个任务。', 'green')
-        cxai_switchMission()
-        return
-    }
-    $.ajax({
-        url: _l.protocol + '//' + _l.host + '/ananas/job?jobid=' + jobId + '&knowledgeid=' + knowledgeId + '&courseid=' + courseId + '&clazzid=' + clazzId + '&jtoken=' + jtoken + '&_dc=' + String(Math.round(new Date())),
-        method: 'GET',
-        success: function (res) {
-            if (res.status) {
-                cxai_logger('读书：' + name + res.msg + ',准备执行下一个任务。', 'green')
-            } else {
-                cxai_logger('读书：' + name + '处理异常,跳过。', 'red')
-            }
-            cxai_switchMission()
-            return
-        },
-        error: function () {
-            cxai_logger('读书：' + name + '请求失败,跳过。', 'red')
-            cxai_switchMission()
-        },
-    })
+function cxai_inspectDocumentReader(target) {
+    try {
+        var doc = target.contentDocument;
+        if (!doc || !/^(interactive|complete)$/.test(doc.readyState)) return null;
+        var frame = doc.getElementById('panView');
+        if (frame && /^(IFRAME|FRAME)$/.test(frame.tagName)) doc = frame.contentDocument;
+        if (!doc || !/^(interactive|complete)$/.test(doc.readyState) || !doc.querySelector('.fileBox li')) return null;
+        return doc.scrollingElement || null;
+    } catch (_) { return null; }
 }
 
-
-function cxai_missonDoucument(dom, obj) {
-    if (cxaiCfg.task) {
-        if (obj['jobid'] === undefined) {
-            cxai_logger("当前只处理任务点任务,跳过", 'red')
-            cxai_switchMission()
-            return
+function cxai_waitDocumentTask(dom, task, label, reader) {
+    if (typeof cxai_getActiveTaskScope === 'function' && cxai_getActiveTaskScope()) return;
+    var scope = cxai_createTaskScope(task, dom);
+    if (!scope.active()) return;
+    var target = dom && (dom[0] || dom);
+    var property = task.property || {};
+    var title = label + '：' + (property.title || property.bookname || property.name || '未命名');
+    var started = Date.now(), scroller = null;
+    if (cxaiCfg.task && task.jobid === undefined && !property.jobid && !property.jobId && task.job !== true) {
+        cxai_logger(title + '，当前设置不处理非任务点', 'gray');
+        cxai_switchMission(task, scope);
+        return;
+    }
+    function check() {
+        if (!scope.active()) return;
+        var container = target && typeof target.closest === 'function' &&
+            target.closest('.ans-attach-ct, .ans-job-ct');
+        if (cxai_taskIsAlreadyComplete(task) || (container && container.classList.contains('ans-job-finished'))) {
+            cxai_logger(title + '，页面已确认完成', 'green');
+            cxai_switchMission(task, scope);
+            return;
         }
-    }
-    let jobId = obj['property']['jobid'],
-        name = obj['property']['name'],
-        jtoken = obj['jtoken'],
-        knowledgeId = _defaults['knowledgeid'],
-        courseId = _defaults['courseid'],
-        clazzId = _defaults['clazzId'];
-    if (obj['job'] === undefined) {
-        cxai_logger('文档：' + name + '检测已完成，准备执行下一个任务。', 'green')
-        cxai_switchMission()
-        return
-    }
-    $.ajax({
-        url: _l.protocol + '//' + _l.host + '/ananas/job/document?jobid=' + jobId + '&knowledgeid=' + knowledgeId + '&courseid=' + courseId + '&clazzid=' + clazzId + '&jtoken=' + jtoken + '&_dc=' + String(Math.round(new Date())),
-        method: 'GET',
-        success: function (res) {
-            if (res.status) {
-                cxai_logger('文档：' + name + res.msg + ',准备执行下一个任务。', 'green')
-            } else {
-                cxai_logger('文档：' + name + '处理异常,跳过。', 'red')
+        if (Date.now() - started >= 60000) {
+            cxai_logger(title + '，暂未收到页面完成状态，已保留任务', 'orange');
+            scope.cancel('document_pending');
+            cxai_setPaused(true);
+            return;
+        }
+        if (reader && localStorage.getItem('cxaiSetting.documentReaderFallback') === 'true' && target) {
+            var view = cxai_inspectDocumentReader(target);
+            if (view && (!scroller || scroller === view) && view.clientHeight > 0) {
+                scroller = view;
+                var max = Math.max(0, view.scrollHeight - view.clientHeight);
+                if (view.scrollTop < max) view.scrollTop = Math.min(max, view.scrollTop + Math.max(1, view.clientHeight * 0.8));
             }
-            cxai_switchMission()
-            return
-        },
-        error: function () {
-            cxai_logger('文档：' + name + '请求失败,跳过。', 'red')
-            cxai_switchMission()
-        },
-    })
-
+        }
+        scope.timeout(check, 1000);
+    }
+    cxai_logger(title + '，等待页面完成状态', 'gray');
+    check();
 }
 
-
-function cxai_missonRead(dom, obj) {
-    if (cxaiCfg.task) {
-        if (obj['jobid'] === undefined) {
-            cxai_logger("当前只处理任务点任务,跳过", 'red')
-            cxai_switchMission()
-            return
-        }
-    }
-    let jobId = obj['property']['jobid'],
-        name = obj['property']['title'],
-        jtoken = obj['jtoken'],
-        knowledgeId = _defaults['knowledgeid'],
-        courseId = _defaults['courseid'],
-        clazzId = _defaults['clazzId'];
-    if (obj['job'] === undefined) {
-        cxai_logger('阅读：' + name + ',检测已完成，准备执行下一个任务。', 'green')
-        cxai_switchMission()
-        return
-    }
-    $.ajax({
-        url: _l.protocol + '//' + _l.host + '/ananas/job/readv2?jobid=' + jobId + '&knowledgeid=' + knowledgeId + '&courseid=' + courseId + '&clazzid=' + clazzId + '&jtoken=' + jtoken + '&_dc=' + String(Math.round(new Date())),
-        method: 'GET',
-        success: function (res) {
-            if (res.status) {
-                cxai_logger('阅读：' + name + res.msg + ',准备执行下一个任务。', 'green')
-            } else {
-                cxai_logger('阅读：' + name + '处理异常,跳过。', 'red')
-            }
-            cxai_switchMission()
-            return
-        },
-        error: function () {
-            cxai_logger('阅读：' + name + '请求失败,跳过。', 'red')
-            cxai_switchMission()
-        }
-    })
-}
+function cxai_missonBook(dom, obj) { return cxai_waitDocumentTask(dom, obj, '读书', false); }
+function cxai_missonDoucument(dom, obj) { return cxai_waitDocumentTask(dom, obj, '文档', true); }
+function cxai_missonRead(dom, obj) { return cxai_waitDocumentTask(dom, obj, '阅读', false); }
 
 
 // 知识图谱任务处理（）
 function cxai_missonKnowledgeGraph(dom, obj) {
-    var name = (obj['property'] && obj['property']['name']) || '知识图谱';
-    cxai_logger('知识图谱：' + name + '，检测是否已完成', 'blue');
-    
-    // 知识图谱通常通过 iframe 加载，尝试查找并展开
-    var target = dom.length > 0 ? dom[0] : null;
-    if (!target) {
-        cxai_logger('知识图谱：' + name + '，未找到容器，跳过', 'orange');
-        cxai_switchMission();
-        return;
+    var scope = cxai_createTaskScope(obj, dom);
+    if (!scope.active()) return;
+    var target = dom && dom[0], name = obj.property && obj.property.name || '知识图谱';
+    var root = target && String(target.tagName).toUpperCase() === 'IFRAME' ? cxai_studyFrameDocument(target) : target;
+    function retain() {
+        if (!scope.active()) return;
+        cxai_logger('知识图谱：' + name + '，未确认展开状态，已保留任务', 'orange');
+        cxai_setPaused(true);
+        scope.cancel('graph_retained');
     }
-    
-    var doc = null;
-    try { doc = target.contentDocument || (target.contentWindow && target.contentWindow.document); } catch (_) {}
-    if (!doc) {
-        cxai_logger('知识图谱：' + name + '，无法访问 iframe 内容，跳过', 'orange');
-        cxai_switchMission();
-        return;
+    function expanded() {
+        try {
+            var graph = root && (root.matches && root.matches('.knowledge-graph-content, .graph-content') ? root : root.querySelector('.knowledge-graph-content, .graph-content'));
+            return !!graph && graph.isConnected !== false && (typeof graph.getClientRects !== 'function' || graph.getClientRects().length > 0);
+        } catch (_) { return false; }
     }
-    
-    // 查找展开按钮
-    var expandBtn = doc.querySelector('.knowledge-graph-expand, .expand-btn, [title="展开"], a[title="展开"]');
-    if (!expandBtn) {
-        // 尝试查找可能已展开的状态
-        var graphContent = doc.querySelector('.knowledge-graph-content, .graph-content');
-        if (graphContent) {
-            cxai_logger('知识图谱：' + name + '，已是展开状态', 'green');
-        } else {
-            cxai_logger('知识图谱：' + name + '，未找到展开按钮，可能已完成或不在当前页面，跳过', 'orange');
-        }
-        cxai_switchMission();
-        return;
+    if (!root) { retain(); return; }
+    var button;
+    try { button = root.querySelector('.knowledge-graph-expand, .expand-btn, [title="展开"], a[title="展开"]'); } catch (_) {}
+    if (button) {
+        try { button.click(); } catch (_) { retain(); return; }
     }
-    
-    try {
-        expandBtn.click();
-        cxai_logger('知识图谱：' + name + '，已点击展开按钮', 'green');
-    } catch (e) {
-        cxai_logger('知识图谱：' + name + '，点击展开按钮失败：' + e.message, 'red');
-    }
-    
-    // 等待展开后处理
-    setTimeout(function () {
-        cxai_logger('知识图谱：' + name + '，处理完成', 'green');
-        cxai_switchMission();
+    scope.timeout(function () {
+        if (expanded()) cxai_switchMission(obj, scope);
+        else retain();
     }, 2000);
 }
 
@@ -5845,103 +7561,379 @@ function cxai_missonKnowledgeGraph(dom, obj) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function cxai_missonWork(dom, obj) {
-    if (!cxaiCfg.work) {
-        cxai_logger('用户设置不自动处理测验，准备处理下一个任务', 'green')
-        cxai_switchMission()
-        return
+    var scope = cxai_createTaskScope(obj, dom);
+    if (!scope.active()) return;
+    if (cxai_skipDisabledChapterQuiz(scope)) return;
+    if (!cxaiCfg.work || cxaiCfg.task && obj.jobid === undefined) {
+        cxai_logger('已按设置跳过此测验', 'gray');
+        cxai_switchMission(obj, scope);
+        return;
     }
-    let isDo;
-    if (cxaiCfg.task) {
-        cxai_logger("当前只处理任务点任务", 'red')
-        if (obj['jobid'] === undefined ? false : true) {
-            isDo = true
-        } else {
-            isDo = false
-        }
-    } else {
-        cxai_logger("当前默认处理所有任务（包括非任务点任务）", 'red')
-        isDo = true
-    }
-    if (isDo) {
-        if (obj['jobid'] !== undefined) {
-            var quizWeb = _l.protocol + '//' + _l.host + '/work/phone/work?workId=' + obj['jobid'].replace('work-', '') + '&courseId=' + _defaults['courseid'] + '&clazzId=' + _defaults['clazzId'] + '&knowledgeId=' + _defaults['knowledgeid'] + '&jobId=' + obj['jobid'] + '&enc=' + obj['enc']
-            // setTimeout(() => { cxai_startDoCyWork(0, dom) }, 3000)
-            setTimeout(() => { cxai_startDoQuizCyWork(0, dom, quizWeb) }, 3000)
-        } else {
-            setTimeout(() => { cxai_startDoCyWork(0, dom) }, 3000)
-        }
-        // } else if (!GM_getValue('cando')) {
-        //     cxai_logger('存在未完成任务点，脚本已暂停执行，请手动处理后刷新网页。', 'red')
-        //     return
-    } else {
-        cxai_logger('用户设置只处理属于任务点的任务，准备处理下一个任务', 'green')
-        cxai_switchMission()
-        return
-    }
+    if (obj.jobid !== undefined) {
+        var params = new URLSearchParams({ workId: String(obj.jobid).replace(/^work-/, ''),
+            courseId: _defaults.courseid, clazzId: _defaults.clazzId, knowledgeId: _defaults.knowledgeid,
+            jobId: obj.jobid, enc: obj.enc });
+        var quizWeb = _l.protocol + '//' + _l.host + '/work/phone/work?' + params.toString();
+        scope.timeout(function () { cxai_startDoQuizCyWork(0, dom, quizWeb, scope); }, 3000);
+    } else scope.timeout(function () { cxai_startDoCyWork(0, dom, scope); }, 3000);
+}
+
+function cxai_skipDisabledChapterQuiz(scope) {
+    if (localStorage.getItem('cxaiSetting.searchEnabled') !== 'false' || !scope || !scope.active() ||
+        cxai_taskModuleType(scope.task) !== 'workid') return false;
+    cxai_logger('自动搜题已关闭，略过本章节测验；未填答、未提交，继续后续课程内容', 'blue');
+    return cxai_switchMission(scope.task, scope);
 }
 
 
+var _cxaiChapterActionStates = Object.create(null);
+
+function cxai_getAccessibleWorkDocument(frame) {
+    try {
+        var node = frame && (frame[0] || frame);
+        if (!node) return null;
+        if (node.nodeType === 9) return node;
+        return node.contentDocument || (node.contentWindow && node.contentWindow.document) || null;
+    } catch (_) { return null; }
+}
+
+function cxai_getOwnerWorkFrame(doc) {
+    try { return doc && doc.defaultView && doc.defaultView.frameElement || null; } catch (_) { return null; }
+}
+
+function cxai_getWorkSubmitConfirmations(doc, frame) {
+    var docs = [], candidates = [], current = doc, owner = frame;
+    for (var depth = 0; current && depth < 6 && docs.indexOf(current) < 0; depth++) {
+        docs.push(current);
+        try {
+            owner = owner || current.defaultView && current.defaultView.frameElement;
+            current = owner && owner.ownerDocument;
+            owner = null;
+        } catch (_) { break; }
+    }
+    docs.forEach(function (entry) {
+        Array.from(entry.querySelectorAll('#workpop, #confirmSubWin')).forEach(function (root) {
+            if (!cxai_canUseStudyControl(root)) return;
+            var prompt = root.querySelector('#popcontent, #tipContent, .con03 > p');
+            var text = String(prompt && prompt.textContent || '').replace(/\s+/g, '');
+            var complete = /^(?:确认|确定)提交[？?]?$/.test(text);
+            var incomplete = /^您还有未做完的.{1,30}[，,]确认提交吗[？?]?$/.test(text);
+            if (!complete && !(incomplete && localStorage.getItem('cxaiSetting.force') === 'true')) return;
+            var buttons = Array.from(root.querySelectorAll('#popok, a.bluebtn, #okBtn'))
+                .filter(function (node) { return cxai_canUseStudyControl(node) &&
+                    /^(?:提交|确定)$/.test(String(node.textContent || '').trim()); });
+            if (buttons.length === 1 && candidates.indexOf(buttons[0]) < 0) candidates.push(buttons[0]);
+        });
+    });
+    return candidates;
+}
+
+function cxai_workResponseOutcome(xhr) {
+    if (!xhr || xhr.status < 200 || xhr.status >= 300) return { known: true, ok: false, message: '保存请求未成功' };
+    var body = xhr.responseJSON;
+    if (!body) { try { body = JSON.parse(xhr.responseText); } catch (_) {} }
+    if (!body || typeof body !== 'object') return { known: false, ok: false };
+    var positive = function (value) { return value === true || value === 1 || value === 'true' || value === 'success'; };
+    var negative = function (value) { return value === false || value === -1 || value === 'false' || value === 'error' || value === 'fail'; };
+    if (negative(body.status) || negative(body.success) || body.code && Number(body.code) >= 400) {
+        return { known: true, ok: false, message: String(body.msg || body.message || '服务器未确认保存') };
+    }
+    var ok = positive(body.status) || positive(body.success) || body.code === 200 || body.code === '200';
+    return { known: ok, ok: ok, submitted: positive(body.submitted) || positive(body.isSubmitted),
+        redirect: typeof body.url === 'string' ? body.url : '', message: String(body.msg || body.message || '') };
+}
+
+function cxai_workStatusSnapshot(doc, frame) {
+    var scopes = [], status = [], done = false, activeDoc = doc;
+    if (frame) activeDoc = cxai_getAccessibleWorkDocument(frame);
+    if (activeDoc) scopes.push(activeDoc);
+    var currentFrame = frame;
+    for (var depth = 0; currentFrame && depth < 5; depth++) {
+        try {
+            var container = currentFrame.closest && currentFrame.closest('.ans-attach-ct, .ans-job-ct');
+            if (container && container.classList.contains('ans-job-finished')) done = true;
+            if (currentFrame.parentElement) scopes.push(currentFrame.parentElement);
+            var ownerWindow = currentFrame.ownerDocument && currentFrame.ownerDocument.defaultView;
+            currentFrame = ownerWindow && ownerWindow.frameElement;
+        } catch (_) { break; }
+    }
+    scopes.forEach(function (scope) {
+        try {
+            Array.prototype.forEach.call(scope.querySelectorAll('.testTit_status'), function (node) {
+                var value = String(node.textContent || '').trim();
+                if (value && status.indexOf(value) < 0) status.push(value);
+            });
+        } catch (_) {}
+    });
+    return { status: status.join('|'), done: done, accessible: !!activeDoc };
+}
+
+function cxai_waitForWorkAction(options) {
+    return new Promise(function (resolve, reject) {
+        var doc = options.document, win = doc && doc.defaultView;
+        if (!win) { reject(new Error('测验文档不可访问，未执行保存或提交')); return; }
+        var frame = options.frame || null, mode = options.mode, initial = cxai_workStatusSnapshot(doc, frame);
+        var initialHref = '', initialTask = cxai_mlist && cxai_mlist[0];
+        try { initialHref = String(doc.location.href); } catch (_) {}
+        var expectedIds = typeof cxai_taskIdentityValues === 'function' ? cxai_taskIdentityValues(initialTask) : [];
+        var settled = false, confirmed = false, responseSaved = false, acknowledgedHref = '', interval, timer, activated = false;
+        var frameOwner = frame && frame.ownerDocument, frameParent = frame && frame.parentElement;
+        var namespace = '.cxaiWorkVerify' + Date.now() + Math.random().toString(16).slice(2);
+        var listeners = [], pendingRequests = [], formAction = null;
+        try {
+            var trigger = options.actionNode, form = trigger && (trigger.form || trigger.closest && trigger.closest('form'));
+            if (form && form.action) formAction = new URL(form.action, initialHref);
+        } catch (_) {}
+        var allowedIds = expectedIds.slice();
+        documentIds(doc).concat(formAction ? requestIds(formAction) : []).forEach(function (id) {
+            if (allowedIds.indexOf(id) < 0) allowedIds.push(id);
+        });
+        function cleanup() {
+            clearInterval(interval); clearTimeout(timer);
+            listeners.forEach(function (entry) { try { entry.off(namespace); } catch (_) {} });
+        }
+        function finish(error, result) {
+            if (settled) return;
+            settled = true; cleanup();
+            if (error) reject(error); else resolve(result);
+        }
+        function currentContext() {
+            if (options.taskScope && !options.taskScope.active()) return false;
+            if (typeof cxai_isPaused === 'function' && cxai_isPaused()) return false;
+            if (initialTask && (!cxai_mlist || cxai_mlist[0] !== initialTask)) return false;
+            try {
+                if (frame && (frame.isConnected === false || frame.ownerDocument !== frameOwner ||
+                    frame.parentElement !== frameParent)) return false;
+                var loaded = frame && cxai_getAccessibleWorkDocument(frame);
+                if (frame && loaded !== doc) {
+                    if (mode !== 'submit' || !responseSaved) return false;
+                    if (!loaded || !loaded.location || /^about:blank(?:[?#]|$)/i.test(String(loaded.location.href))) return true;
+                    var actual = new URL(String(loaded.location.href)), original = new URL(initialHref);
+                    if (actual.origin !== original.origin) return false;
+                    var ids = documentIds(loaded);
+                    if (ids.some(function (id) { return allowedIds.indexOf(id) < 0; })) return false;
+                    if (ids.length) return true;
+                    if (!acknowledgedHref) return false;
+                    var expected = new URL(acknowledgedHref, initialHref);
+                    actual.hash = expected.hash = '';
+                    actual.searchParams.sort(); expected.searchParams.sort();
+                    return actual.href === expected.href;
+                }
+                if (initialHref && String(doc.location.href) !== initialHref) return false;
+                if (win.document && win.document !== doc) return false;
+            } catch (_) { return false; }
+            return true;
+        }
+        function documentIds(candidate) {
+            try {
+                var fields = {};
+                Array.from(candidate.querySelectorAll('input[name], input[id]')).forEach(function (input) {
+                    var key = input.name || input.id;
+                    if (/^(?:workid|jobid)$/i.test(key || '')) fields[key] = input.value;
+                });
+                return requestIds(new URL(String(candidate.location.href)), fields);
+            } catch (_) { return []; }
+        }
+        function requestIds(url, data) {
+            var values = [];
+            function add(key, value) {
+                if (!/^(?:workid|jobid)$/i.test(String(key)) || value === undefined || value === null || String(value) === '') return;
+                value = String(value);
+                if (values.indexOf(value) < 0) values.push(value);
+                if (/^work-/.test(value) && values.indexOf(value.slice(5)) < 0) values.push(value.slice(5));
+            }
+            url.searchParams.forEach(function (value, key) { add(key, value); });
+            if (typeof data === 'string') {
+                try { data = JSON.parse(data); } catch (_) {
+                    try { new URL('https://fixture.invalid/?' + data.replace(/^\?/, '')).searchParams.forEach(function (value, key) { add(key, value); }); } catch (_) {}
+                    data = null;
+                }
+            }
+            if (data && typeof data === 'object') Object.keys(data).forEach(function (key) { add(key, data[key]); });
+            return values;
+        }
+        function isWorkMutation(settings) {
+            var method = String(settings && (settings.type || settings.method) || 'GET').toUpperCase();
+            if (method === 'GET' || method === 'HEAD') return false;
+            try {
+                var url = new URL(String(settings && settings.url || ''), initialHref), base = new URL(initialHref);
+                if (url.origin !== base.origin) return false;
+                var isFormAction = formAction && url.origin === formAction.origin && url.pathname === formAction.pathname;
+                if (!isFormAction && !/(?:^|\/)work\/(?:[^/]+\/)*(?:addstudentwork[^/]*|save[^/]*|submit[^/]*|commit[^/]*|finish[^/]*)$/i.test(url.pathname)) return false;
+                var ids = requestIds(url, settings && settings.data);
+                if (ids.length && allowedIds.length && !ids.every(function (value) { return allowedIds.indexOf(value) >= 0; })) return false;
+                return true;
+            } catch (_) { return false; }
+        }
+        function onSend(_event, xhr, settings) {
+            if (!settled && activated && currentContext() && isWorkMutation(settings) && pendingRequests.indexOf(xhr) < 0) pendingRequests.push(xhr);
+        }
+        function onComplete(_event, xhr, settings) {
+            if (settled || pendingRequests.indexOf(xhr) < 0 || !isWorkMutation(settings)) return;
+            if (!currentContext()) { finish(new Error('任务已暂停或测验页面已变化，未继续推进；请核查保存状态')); return; }
+            var outcome = cxai_workResponseOutcome(xhr);
+            if (outcome.known && !outcome.ok) { finish(new Error(outcome.message || '服务器拒绝保存')); return; }
+            if (outcome.ok) {
+                responseSaved = true;
+                if (outcome.redirect) acknowledgedHref = outcome.redirect;
+                if (mode === 'save') finish(null, { saved: true, submitted: false });
+                else if (outcome.submitted) finish(null, { saved: true, submitted: true });
+            }
+        }
+        [win.jQuery, win.$].forEach(function (jq, index, all) {
+            if (typeof jq !== 'function' || all.indexOf(jq) !== index) return;
+            try {
+                var target = jq(doc);
+                if (target && typeof target.on === 'function') {
+                    target.on('ajaxSend' + namespace, onSend);
+                    target.on('ajaxComplete' + namespace, onComplete);
+                    listeners.push(target);
+                }
+            } catch (_) {}
+        });
+        function tick() {
+            if (settled) return;
+            if (!currentContext()) { finish(new Error('已暂停或测验页面已变化，未继续确认或推进；请核查测验状态')); return; }
+            var snapshot = cxai_workStatusSnapshot(doc, frame);
+            var complete = !initial.done && snapshot.done || snapshot.status !== initial.status && /已完成|待批阅|已提交/.test(snapshot.status);
+            if (complete) { finish(null, { saved: true, submitted: true }); return; }
+            if (mode === 'save' && responseSaved) { finish(null, { saved: true, submitted: false }); return; }
+            if (mode === 'submit' && !confirmed && typeof options.confirm === 'function') {
+                try { confirmed = options.confirm() === true; } catch (error) { finish(error); }
+            }
+        }
+        interval = setInterval(tick, 200);
+        timer = setTimeout(function () { finish(new Error(mode === 'submit' ? '尚未确认提交结果，已保留此测验且不会自动重复提交' : '尚未收到服务器保存成功确认，已保留此测验')); }, options.timeout || 25000);
+        try {
+            activated = true;
+            var result = options.activate();
+            if (result && typeof result.then === 'function') result.catch(function (error) { finish(error); });
+            tick();
+        } catch (error) { finish(error); }
+    });
+}
+
+
+function cxai_finishChapterQuiz(options) {
+    var task = cxai_mlist && cxai_mlist[0], taskScope = options.taskScope;
+    if (taskScope && (taskScope.task !== task || !taskScope.active())) return Promise.resolve(false);
+    var identities = cxai_taskIdentityValues(task);
+    var doc = options.document;
+    if (!doc || !doc.defaultView) { cxai_logger('未找到可访问的测验文档，已保留当前任务', 'red'); return Promise.resolve(false); }
+    var key = identities.join('|');
+    if (!key) { try { key = doc.location.href; } catch (_) { key = 'current-work'; } }
+    if (_cxaiChapterActionStates[key]) return _cxaiChapterActionStates[key];
+    var blocked = options.skipped > 0 || typeof _cxaiAutoSubmitBlocked !== 'undefined' && _cxaiAutoSubmitBlocked;
+    var enabled = localStorage.getItem('cxaiSetting.sub') === 'true';
+    var force = enabled && localStorage.getItem('cxaiSetting.force') === 'true';
+    if (typeof _cxaiWriteVerificationFailed !== 'undefined' && _cxaiWriteVerificationFailed) {
+        cxai_logger('至少一道题的控件状态未确认，已停止自动保存和提交，请人工核对', 'orange');
+        return Promise.resolve(false);
+    }
+    var requiresReview = typeof _cxaiChapterReviewPending !== 'undefined' && _cxaiChapterReviewPending;
+    var submit = enabled && !requiresReview && localStorage.getItem('cxaiSetting.searchEnabled') !== 'false' && (!blocked || force);
+    var win = doc.defaultView, frame = options.frame || null;
+    var previousConfirmations = submit ? cxai_getWorkSubmitConfirmations(doc, frame) : [];
+    function clickButton(button, fallback) {
+        var node = button && (button[0] || button);
+        if (node && typeof node.click === 'function') return node.click();
+        if (fallback && typeof win[fallback] === 'function') return win[fallback]();
+        throw new Error('未找到' + (submit ? '提交' : '保存') + '入口，未执行操作');
+    }
+    function confirmOnce() {
+        if (localStorage.getItem('cxaiSetting.sub') !== 'true' || localStorage.getItem('cxaiSetting.searchEnabled') === 'false') {
+            throw new Error('自动提交或自动搜题已关闭，未点击测验确认');
+        }
+        var currentDoc = frame ? cxai_getAccessibleWorkDocument(frame) : doc;
+        if (!currentDoc) return false;
+        var candidates = cxai_getWorkSubmitConfirmations(currentDoc, frame);
+        if (candidates.length !== 1 || previousConfirmations.indexOf(candidates[0]) >= 0) return false;
+        candidates[0].click();
+        return true;
+    }
+    cxai_logger(submit ? (blocked ? '存在未完成题目，按已开启的强制提交设置处理；正在核实提交结果' : '测验作答完成，正在提交并核实结果') : '正在保存测验草稿并等待服务器确认', blocked ? 'orange' : 'blue');
+    var promise = cxai_waitForWorkAction({
+        document: doc, frame: frame, mode: submit ? 'submit' : 'save', taskScope: taskScope,
+        actionNode: submit ? options.submitButton && (options.submitButton[0] || options.submitButton) : options.saveButton && (options.saveButton[0] || options.saveButton),
+        activate: function () { if (cxai_isPaused() || taskScope && !taskScope.active()) throw new Error('任务已暂停或页面已变化，未执行保存或提交'); return submit ? clickButton(options.submitButton, 'btnBlueSubmit') : clickButton(options.saveButton, 'noSubmit'); },
+        confirm: submit ? confirmOnce : null
+    }).then(function (result) {
+        if (taskScope && !taskScope.active() || task && (!cxai_mlist || cxai_mlist[0] !== task)) {
+            cxai_logger('保存结果已确认，但当前任务已更换；未继续操作旧任务队列', 'orange');
+            return false;
+        }
+        cxai_logger(result.submitted ? '服务器已确认测验提交完成' : '服务器已确认草稿保存；此测验仍待提交', result.submitted ? 'green' : 'orange');
+        if (!result.submitted && result.saved && taskScope && localStorage.getItem('cxaiSetting.sub') !== 'true') {
+            cxai_recordChapterDraft(taskScope.route, task);
+        }
+        var actionCallback = result.submitted ? options.onComplete : options.onDraft;
+        if (typeof actionCallback === 'function') actionCallback(result);
+        return true;
+    }).catch(function (error) {
+        if (taskScope && !taskScope.active()) return false;
+        if (typeof cxai_markQuestionFailed === 'function') cxai_markQuestionFailed();
+        cxai_logger((error && error.message || '保存或提交结果未确认') + '；请手动核查后刷新重试', 'red');
+        return false;
+    });
+    _cxaiChapterActionStates[key] = promise;
+    return promise;
+}
+
 var _cxaiQuizWorkRunning = false;
 var _cxaiQuizSkipped = 0;
-function cxai_doQuizWork($dom) {
-    if (_cxaiQuizWorkRunning) return;
+function cxai_doQuizWork($dom, taskScope) {
+    if (_cxaiQuizWorkRunning || taskScope && !taskScope.active()) return;
+    var $cy = $dom.find('.Wrappadding form');
+    var TimuList = $cy.find('.zquestions .Py-mian1');
+    if (!TimuList.length) { cxai_logger('测验题目尚未加载，未执行答题或提交；请检查后重试', 'red'); return; }
     _cxaiQuizWorkRunning = true;
+    if (taskScope) {
+        var workDoc = TimuList[0] && TimuList[0].ownerDocument;
+        taskScope.onCleanup(function () { _cxaiQuizWorkRunning = false; });
+        TimuList._cxaiTaskScope = taskScope;
+        TimuList._cxaiWorkDoc = workDoc;
+        TimuList._cxaiWorkFrame = cxai_getOwnerWorkFrame(workDoc);
+    }
     _cxaiQuizSkipped = 0;
-    setTimeout(function() { _cxaiQuizWorkRunning = false; }, 60000);
-    let $cy = $dom.find('.Wrappadding form')
-    $subBtn = $cy.find('.zquestions .zsubmit .btn-ok-bottom')
-    $okBtn = $dom.find('#okBtn')
-    $saveBtn = $cy.find('.zquestions .zsubmit .btn-save')
-    let TimuList = $cy.find('.zquestions .Py-mian1')
-    cxai_startDoQuizTimu(0, TimuList)
+    _cxaiAutoSubmitBlocked = false;
+    _cxaiWriteVerificationFailed = false;
+    _cxaiChapterReviewPending = false;
+    $subBtn = $cy.find('.zquestions .zsubmit .btn-ok-bottom');
+    $okBtn = $dom.find('#okBtn');
+    $saveBtn = $cy.find('.zquestions .zsubmit .btn-save');
+    cxai_startDoQuizTimu(0, TimuList);
 }
 
 
 function cxai_startDoQuizTimu(index, TimuList) {
+    var taskScope = TimuList._cxaiTaskScope;
+    if (taskScope && (!taskScope.active() || !cxai_chapterWorkDocCurrent(TimuList._cxaiWorkDoc, TimuList._cxaiWorkFrame))) return;
     if (cxai_isPaused()) {
         if (!_cxaiPauseMsgShown) { cxai_logger('⏸ 任务已暂停，5 秒后继续下一题...', 'warn'); _cxaiPauseMsgShown = true; }
         setTimeout(() => { cxai_startDoQuizTimu(index, TimuList) }, 5000);
         return;
     }
     if (index === TimuList.length) {
-        _cxaiQuizWorkRunning = false;
-        if (localStorage.getItem('cxaiSetting.sub') === 'true' && _cxaiQuizSkipped === 0) {
-            cxai_logger('测验处理完成，准备自动提交。', 'green')
-            setTimeout(() => {
-                $subBtn.click()
-                setTimeout(() => {
-                    $okBtn.click()
-                    cxai_logger('提交成功，准备切换下一个任务。', 'green')
-                    cxai_mlist.splice(0, 1)
-                    _domList.splice(0, 1)
-                    setTimeout(() => { cxai_switchMission() }, 3000)
-                }, 3000)
-            }, 5000)
-        } else if (localStorage.getItem('cxaiSetting.sub') === 'true' && localStorage.getItem('cxaiSetting.force') === 'true') {
-            cxai_logger('测验处理完成，存在无答案题目,由于用户设置了强制提交，准备自动提交。', 'red')
-            setTimeout(() => {
-                $subBtn.click()
-                setTimeout(() => {
-                    $okBtn.click()
-                    cxai_logger('提交成功，准备切换下一个任务。', 'green')
-                    cxai_mlist.splice(0, 1)
-                    _domList.splice(0, 1)
-                    setTimeout(() => { cxai_switchMission() }, 3000)
-                }, 3000)
-            }, 5000)
-        } else {
-            cxai_logger(_cxaiQuizSkipped > 0 ? '存在 ' + _cxaiQuizSkipped + ' 道未答题目，自动保存！' : '测验处理完成，自动保存！', 'green')
-            setTimeout(() => {
-                $saveBtn.click()
-                setTimeout(() => {
-                    cxai_logger('保存成功，准备切换下一个任务。', 'green')
-                    cxai_mlist.splice(0, 1)
-                    _domList.splice(0, 1)
-                    setTimeout(() => { cxai_switchMission() }, 3000)
-                }, 3000)
-            }, 5000)
-        }
-        return
+        var workDoc = TimuList[0] && TimuList[0].ownerDocument || $saveBtn[0] && $saveBtn[0].ownerDocument;
+        cxai_finishChapterQuiz({
+            document: workDoc,
+            frame: cxai_getOwnerWorkFrame(workDoc),
+            saveButton: $saveBtn, submitButton: $subBtn, confirmButton: $okBtn,
+            skipped: _cxaiQuizSkipped, taskScope: taskScope,
+            onComplete: function () {
+                if (taskScope && taskScope.active()) cxai_switchMission(taskScope.task, taskScope);
+            },
+            onDraft: function () {
+                if (taskScope && taskScope.active()) {
+                    if (localStorage.getItem('cxaiSetting.sub') === 'true') taskScope.cancel('work_retained');
+                    else cxai_switchMission(taskScope.task, taskScope);
+                }
+            }
+        }).then(function (confirmed) {
+            if (!taskScope) { _cxaiQuizWorkRunning = false; return; }
+            if (!confirmed && taskScope.active()) taskScope.cancel('work_retained');
+        });
+        return;
     }
     // 复合大题（阅读理解/材料题）：先遍历子题
     let $subQuestions = $(TimuList[index]).find('.reading_answer')
@@ -5951,6 +7943,9 @@ function cxai_startDoQuizTimu(index, TimuList) {
         cxai_processSubQuestions(0, $subQuestions, parentQuestion, function () { return cxaiCfg.time }, function () { cxai_startDoQuizTimu(index + 1, TimuList) })
         return
     }
+    if (cxai_handleAdvancedQuestion($(TimuList[index]), { index: index, total: TimuList.length }, function () {
+        setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, cxaiCfg.time);
+    })) return;
     // 获取当前题目所属的window对象 (可能是iframe)
     let contextWindow = TimuList[index] ? (TimuList[index].ownerDocument.defaultView || unsafeWindow) : unsafeWindow;
     let questionFull = $(TimuList[index]).find('.Py-m1-title').html()
@@ -5960,17 +7955,9 @@ function cxai_startDoQuizTimu(index, TimuList) {
     let _question = cxai_tidyQuestion(questionFull).replace(/.*?\[.*?题\]\s*\n\s*/, '').trim()
     let _questionImages = cxaiExtractImages(questionFull)
     if (_questionImages.length > 0) { cxai_logger('检测到题目包含 ' + _questionImages.length + ' 张图片', 'blue') }
-    let typeName = questionFull.match(/.*?[\[(](.*?)[\])]|$/)[1];
-    let _type = ({
-        单选题: 0, 单项选择题: 0, 单选: 0, 选择题: 0,
-        多选题: 1, 多项选择题: 1, 多选: 1,
-        填空题: 2, 填空: 2,
-        判断题: 3, 是非题: 3, 判断: 3,
-        简答题: 4, 简答: 4, 问答题: 4, 名词解释: 4, 论述题: 4, 论述: 4,
-        计算题: 4, 计算: 4, 分录题: 4, 资料题: 4, 作图题: 4, 其他: 4, 其它: 4, 阅读理解: 4, 阅读: 4, 阅读题: 4, 理解题: 4, 完形填空: 4, 完形: 4, 综合题: 4,
-        写作题: 5,
-        翻译题: 6
-    })[typeName]
+    var quizTypeInfo = cxai_getExamPreviewType($(TimuList[index]));
+    let typeName = quizTypeInfo.typeName;
+    let _type = quizTypeInfo.type;
     let _a = []
     let _answerTmpArr
     var check_answer_flag = 0;
@@ -6015,472 +8002,80 @@ function cxai_startDoQuizTimu(index, TimuList) {
         }
     }
 
-    cxai_currentQuestionMeta = { index: index, total: TimuList.length, typeName: typeName, questionText: _question }
+    cxai_trackQuestion({ index: index, total: TimuList.length, typeName: typeName, questionText: _question }, TimuList[index]);
     switch (_type) {
         case 0: {
-            //遍历选项列表
-            _answerTmpArr = $(TimuList[index]).find('.answerList.singleChoice li')
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
+            cxai_runChoiceQuestion($(TimuList[index]).find('.answerList.singleChoice li'), {
+                node: TimuList[index], question: _question, type: 0, direct: true, stopOnFailure: true, continueOnReview: true,
+                next: function () { cxai_startDoQuizTimu(index + 1, TimuList); },
+                retry: function () { cxai_startDoQuizTimu(index, TimuList); }
             });
-            mergedAnswers = mergedAnswers.join("|");
-
-            _question = cxai_buildPrompt({ type: '单选题', question: _question, options: mergedAnswers.split('|') })
-            //判断题目是否已作答
-            var _redoLogged = false;
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                if ($(_answerTmpArr[i]).attr('aria-label')) {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green')
-                        check_answer_flag = 1;
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30)
-                    } else {
-                        if (!_redoLogged) { cxai_logger(index + 1 + '此题已作答，重做模式下重新作答', 'blue'); _redoLogged = true; }
-                        // 重做模式：先取消已选选项
-
-                        $(_answerTmpArr[i]).click()
-                                        }
-                    break
-                }
-            }
-            if (check_answer_flag === 0) {
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs);
-                    _answerTmpArr = $(TimuList[index]).find('.answerList.singleChoice li')
-                    $.each(_answerTmpArr, (i, t) => {
-                        _a.push(cxai_tidyStr($(t).html()).replace(/^[A-Ga-g][.、]?\s*\n?\s*/, '').trim())
-                    })
-                    let _i = cxaiMatchByLetter(agrs, _a.length);
-                    if (_i === -1) { _i = _a.findIndex(function(item) { return item === agrs; }); }
-                    if (_i === -1) { _i = cxai_findBestFuzzyMatch(_a, agrs, undefined, true); }
-                    if (_i === -1) { _i = cxaiFindAnswerIndex(_a, agrs); }
-                    if (_i === -1) {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('AI未能完美匹配正确答案，请尝试更换更高级模型或手动选择，跳过此题', 'red')
-                        // cxaiCfg.sub = 0
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    } else {
-                        $(_answerTmpArr[_i]).click()
-                                            cxai_logger('自动答题成功，准备切换下一题', 'green')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    }
-            }).catch((_e) => {
-                _cxaiQuizSkipped++;
-                cxai_logger('搜题失败(' + (_e && _e.c !== undefined ? '放弃' : '异常') + ')，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-            });
-        }
-            break
+            break;
         }
         case 1: {
-            //遍历选项列表
-            _answerTmpArr = $(TimuList[index]).find('.answerList.multiChoice li')
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
+            cxai_runChoiceQuestion($(TimuList[index]).find('.answerList.multiChoice li'), {
+                node: TimuList[index], question: _question, type: 1, direct: true, stopOnFailure: true, continueOnReview: true,
+                next: function () { cxai_startDoQuizTimu(index + 1, TimuList); },
+                retry: function () { cxai_startDoQuizTimu(index, TimuList); }
             });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '多选题', question: _question, options: mergedAnswers.split('|'), answer_format: "用'|'分割多个答案" })
-            //判断题目是否已作答
-            var _redoLogged = false;
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                if ($(_answerTmpArr[i]).attr('aria-label')) {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green')
-                        check_answer_flag = 1;
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30)
-                        break
-                    } else {
-                        if (!_redoLogged) { cxai_logger(index + 1 + '此题已作答，重做模式下重新作答', 'blue'); _redoLogged = true; }
-                        // 重做模式：先取消已选选项
-
-                        $(_answerTmpArr[i]).click()
-                                            // 不break，继续取消其他已选选项
-                    }
-                }
-            }
-            if (check_answer_flag === 0) {
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs);
-                    if (agrs === '暂无答案') {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('AI未能完美匹配正确答案，请尝试更换更高级模型或手动选择，跳过此题', 'red')
-                        // cxaiCfg.sub = 0
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    } else {
-                        _answerTmpArr = $(TimuList[index]).find('.answerList.multiChoice li')
-                        let _multiOptions = []
-                        $.each(_answerTmpArr, (i, t) => {
-                            _multiOptions.push(cxai_tidyStr($(t).html()).replace(/^[A-Ga-g][.、]?\s*\n?\s*/, '').trim())
-                        })
-                        let _matchedIndices = cxaiMatchMultipleByLetter(agrs, _multiOptions.length);
-                        if (_matchedIndices.length === 0) {
-                            $.each(_multiOptions, function(i, t) {
-                                if (agrs.indexOf(_multiOptions[i]) !== -1) _matchedIndices.push(i);
-                            });
-                        }
-                        if (_matchedIndices.length === 0) {
-                            _matchedIndices = cxaiFindMultipleIndices(_multiOptions, agrs);
-                        }
-                        cxaiClickOptions(_answerTmpArr, _matchedIndices,
-                            function(idx) { $(_answerTmpArr[idx]).click(); },
-                            function(idx) { return ($(_answerTmpArr[idx]).attr('class') || '').indexOf('cur') !== -1; }
-                        );
-                                            // 最终检查（等待点击+补选全部完成）
-                        var _totalWait = 300 + _answerTmpArr.length * 600 + _matchedIndices.length * 600 + 500 + (_matchedIndices.length) * 500 + 600;
-                        setTimeout(() => {
-                            if (_matchedIndices.length === 0) {
-                                _cxaiQuizSkipped++;
-                                cxai_logger('AI未能匹配任何选项，请手动选择', 'red')
-                            } else {
-                                var allSelected = true;
-                                for (var ci = 0; ci < _matchedIndices.length; ci++) {
-                                    if (($(_answerTmpArr[_matchedIndices[ci]]).attr('class') || '').indexOf('cur') === -1) {
-                                        allSelected = false;
-                                    }
-                                }
-                                if (allSelected) {
-                                    cxai_logger('自动答题成功，准备切换下一题', 'green')
-                                } else {
-                                    cxai_logger('部分选项未能选中，请手动确认', 'orange')
-                                }
-                            }
-                            setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        }, _totalWait)
-                    }
-                }).catch((_e) => {
-                    _cxaiQuizSkipped++;
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-                })
-            }
+            break;
         }
-            break
         case 2: {
-            // 填空题处理 - 使用全局editors数组 (ExtJS)
-            let tkList = $(TimuList[index]).find('.blankList2 input')
-            // 使用属性选择器匹配包含editorIndex的元素
-            let tkEditorBlocks = $(TimuList[index]).find('[data-editorindex]')
-
-            // 检查是否使用UEditor编辑器
-            if (tkEditorBlocks && tkEditorBlocks.length > 0) {
-                let firstTextarea = $(TimuList[index]).find('textarea[name^="answer"]')
-                if (firstTextarea.length > 0 && $(firstTextarea[0]).val() && $(firstTextarea[0]).val().trim() !== '' && !cxai_isRedoMode()) {
-                    cxai_logger("此题已作答,跳过", "green");
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30);
-                    break
-                }
-
-                _question = cxai_buildPrompt({ type: '填空题', question: _question, answer_format: "多个填空用'|'分隔" })
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs);
-                    if (agrs === '暂无答案') {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('AI未能完美匹配正确答案，请尝试更换更高级模型或手动选择，跳过此题', 'red')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-                    let answers = cxaiSplitFillAnswers(agrs, $(TimuList[index]).find('[data-editorindex]').length)
-                    let editorBlocks = $(TimuList[index]).find('[data-editorindex]')
-
-                    $.each(editorBlocks, (i, block) => {
-                        let editorIndex = $(block).attr('data-editorindex')
-                        let itemId = $(block).attr('data-itemid')
-                        let answerContent = answers[i] || answers[0] || agrs
-
-                        setTimeout(() => {
-                            try {
-                                let ueditor = null
-
-                                // 1. 尝试通过 contextWindow.editors 获取
-                                if (contextWindow.editors && contextWindow.editors[editorIndex]) {
-                                    ueditor = contextWindow.editors[editorIndex].ueditor
-                                }
-
-                                // 2. 尝试通过 contextWindow.UE.instants 获取
-                                if (!ueditor && contextWindow.UE && contextWindow.UE.instants) {
-                                    let instantKey = 'ueditorInstant' + editorIndex
-                                    ueditor = contextWindow.UE.instants[instantKey]
-                                }
-
-                                // 3. 尝试通过标准ID获取 (ananas-editor-answer + itemId)
-                                if (!ueditor && itemId && contextWindow.UE && contextWindow.UE.getEditor) {
-                                    ueditor = contextWindow.UE.getEditor('ananas-editor-answer' + itemId)
-                                }
-
-                                if (ueditor) {
-                                    ueditor.setContent(answerContent)
-                                    cxai_logger(`填空题第${i + 1}空已填入 (Index: ${editorIndex})`, 'green')
-                                } else {
-                                    cxai_logger(`填空题第${i + 1}空未找到编辑器实例 (Index: ${editorIndex}, ItemId: ${itemId})`, 'yellow')
-                                }
-
-                                // 始终尝试更新隐藏的textarea作为兜底
-                                if (itemId) {
-                                    let textarea = $('#answer' + itemId)
-                                    if (textarea.length > 0) {
-                                        textarea.val(answerContent)
-                                        try {
-                                            if (textarea[0].value === answerContent) {
-                                                textarea[0].dispatchEvent(new Event('change'))
-                                                textarea[0].dispatchEvent(new Event('input'))
-                                            }
-                                        } catch (e) { /* empty */ }
-                                    }
-                                }
-                            } catch (e) {
-                                cxai_logger('填空题填入详情失败：' + e.message, 'red')
-                            }
-                        }, 500 * (i + 1))
-                    })
-
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time + 300 * editorBlocks.length)
-                }).catch((_e) => {
-                    _cxaiQuizSkipped++;
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-                })
-            } else if (tkList && tkList.length > 0) {
-                // 普通input模式（旧版页面）
-                if ($(tkList[0]).val() && $(tkList[0]).val().trim() !== '' && !cxai_isRedoMode()) {
-                    cxai_logger("此题已作答,跳过", "green");
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30);
-                    break
-                }
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs);
-                    if (agrs === '暂无答案') {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('AI未能完美匹配正确答案，请尝试更换更高级模型或手动选择，跳过此题', 'red')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-                    let answers = cxaiSplitFillAnswers(agrs, $(TimuList[index]).find('.blankList2 input').length)
-                    let inputList = $(TimuList[index]).find('.blankList2 input')
-                    $.each(inputList, (i, t) => {
-                        setTimeout(() => {
-                            $(t).val(answers[i] || answers[0] || agrs)
-                            // 触发input事件以确保框架能够检测到值的变化
-                            $(t).trigger('input').trigger('change')
-                        }, 200)
-                    })
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                }).catch((_e) => {
-                    _cxaiQuizSkipped++;
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-                });
-            } else {
-                cxai_logger('未找到填空题输入区域，跳过此题', 'red')
-                setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
+            var $fillQuestion = $(TimuList[index]);
+            var $fillBlocks = $fillQuestion.find('[data-editorindex]');
+            var fillTargets = $fillBlocks.length ? cxai_makeQuizFillTargets($fillQuestion, contextWindow) : cxai_makeFillTargets($fillQuestion.find('.blankList2 input'));
+            if (!fillTargets.length) {
+                cxai_markQuestionFailed('未找到填空题输入区域，已停止自动提交');
+                setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, cxaiCfg.time);
+                break;
             }
-            break
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete(fillTargets)) {
+                cxai_logger('此题所有空均已作答，跳过', 'green');
+                setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, 30);
+                break;
+            }
+            var fillPrompt = cxai_buildPrompt({ type: '填空题', question: _question, blank_count: fillTargets.length });
+            cxai_getAnswer(_type, fillPrompt).then(async function (answer) {
+                await cxai_writeFillAnswers(answer, fillTargets);
+                cxai_logger('填空题写入已核对，准备下一题', 'green');
+                setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_startDoQuizTimu(index, TimuList); }, 5000); return; }
+                if (error && error._cancelled && !error._needsReview) return;
+                cxai_markQuestionFailed(error && error.message || '填空题未完成，请手动核对', error);
+                if (error && error._writeVerificationFailed) return;
+                setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, cxaiCfg.time);
+            });
+            break;
         }
         case 3: {
-            _answerTmpArr = $(TimuList[index]).find('.answerList.panduan li')
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push($(t).text().trim())
+            cxai_runChoiceQuestion($(TimuList[index]).find('.answerList.panduan li'), {
+                node: TimuList[index], question: _question, type: 3, direct: true, stopOnFailure: true, continueOnReview: true,
+                next: function () { cxai_startDoQuizTimu(index + 1, TimuList); },
+                retry: function () { cxai_startDoQuizTimu(index, TimuList); }
             });
-            //判断题目是否已作答
-            var _redoLogged = false;
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                if ($(_answerTmpArr[i]).attr('aria-label')) {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green')
-                        check_answer_flag = 1;
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30)
-                    } else {
-                        if (!_redoLogged) { cxai_logger(index + 1 + '此题已作答，重做模式下重新作答', 'blue'); _redoLogged = true; }
-                        // 重做模式：先取消已选选项
-
-                        $(_answerTmpArr[i]).click()
-                                        }
-                    break
-                }
-            }
-            if (check_answer_flag === 0) {
-                _question = cxai_buildPrompt({ type: '判断题', question: _question, answer_format: "只回答正确或错误" })
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs);
-                    let judgeResult = cxai_parseJudgeAnswer(agrs)
-                    if (judgeResult === null) {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('答案匹配出错，准备切换下一题', 'red')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-                    let _i = cxai_findJudgeOptionIndex(_a, judgeResult === 'true')
-                    if (_i === -1) {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('未匹配到正确选项，跳过', 'red')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-                    setTimeout(() => {
-                        $(_answerTmpArr[_i]).click()
-                                            cxai_logger('自动答题成功，准备切换下一题', 'green')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    }, 300)
-                }).catch((_e) => {
-                    _cxaiQuizSkipped++;
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-                });
-            }
-            break
+            break;
         }
-        case 4: { // 简答题或材料题
-            _question = cxai_buildPrompt({ type: '简答题或材料题', question: _question })
-
-            // 查找可能的编辑器区域（通过data-editorindex）
-            let jdEditorBlocks = $(TimuList[index]).find('[data-editorindex]')
-            let jdTextareas = $(TimuList[index]).find('textarea[name^="answer"]')
-
-            // 检查是否已作答
-            let jdIsAnswered = false
-
-            // 优先处理UEditor编辑器
-            if (jdEditorBlocks && jdEditorBlocks.length > 0) {
-                if (jdTextareas.length > 0 && $(jdTextareas[0]).val() && $(jdTextareas[0]).val().trim() !== '' && !cxai_isRedoMode()) {
-                    cxai_logger(index + 1 + '简答题已作答，准备切换下一题', 'green')
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30)
-                    break
-                }
-
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs);
-                    if (agrs === '暂无答案') {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('AI无法匹配答案，请手动完成', 'red')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-
-                    // 获取第一个编辑器（简答题通常只有一个）
-                    let firstBlock = jdEditorBlocks.first()
-                    if (firstBlock.length > 0) {
-                        let editorIndex = firstBlock.attr('data-editorindex')
-                        let itemId = firstBlock.attr('data-itemid')
-                        // 如果container上没有itemid，尝试从子元素或关联的textarea找
-                        if (!itemId && jdTextareas.length > 0) {
-                            let tid = $(jdTextareas[0]).attr('id')
-                            if (tid) itemId = tid.replace('answer', '')
-                        }
-
-                        setTimeout(() => {
-                            try {
-                                let ueditor = null
-
-                                // 1. 尝试通过 contextWindow.editors 获取
-                                if (contextWindow.editors && contextWindow.editors[editorIndex]) {
-                                    ueditor = contextWindow.editors[editorIndex].ueditor
-                                }
-
-                                // 2. 尝试通过 contextWindow.UE.instants 获取
-                                if (!ueditor && contextWindow.UE && contextWindow.UE.instants) {
-                                    let instantKey = 'ueditorInstant' + editorIndex
-                                    ueditor = contextWindow.UE.instants[instantKey]
-                                }
-
-                                // 3. 尝试通过标准ID获取 (ananas-editor-answer + itemId)
-                                if (!ueditor && itemId && contextWindow.UE && contextWindow.UE.getEditor) {
-                                    ueditor = contextWindow.UE.getEditor('ananas-editor-answer' + itemId)
-                                }
-
-                                if (ueditor) {
-                                    ueditor.setContent(agrs)
-                                    cxai_logger(`简答题已填入 (Index: ${editorIndex})`, 'green')
-                                } else {
-                                    cxai_logger(`简答题未找到编辑器实例 (Index: ${editorIndex}, ItemId: ${itemId})`, 'yellow')
-                                }
-
-                                // 兜底：更新隐藏textarea
-                                if (jdTextareas.length > 0) {
-                                    let ta = $(jdTextareas[0])
-                                    ta.val(agrs)
-                                    // 触发change/input事件
-                                    try {
-                                        ta[0].dispatchEvent(new Event('change'))
-                                        ta[0].dispatchEvent(new Event('input'))
-                                    } catch (e) { /* empty */ }
-                                }
-                            } catch (e) {
-                                cxai_logger('简答题填入失败：' + e.message, 'red')
-                                // 尝试直接设置textarea
-                                if (jdTextareas.length > 0) {
-                                    $(jdTextareas[0]).val(agrs)
-                                    cxai_logger('简答题通过textarea填入答案', 'blue')
-                                }
-                            }
-                        }, 500)
-                    } else {
-                        // Fallback direct textarea
-                        if (jdTextareas.length > 0) {
-                            $(jdTextareas[0]).val(agrs)
-                            cxai_logger('简答题通过textarea填入答案', 'blue')
-                        }
-                    }
-
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                }).catch((_e) => {
-                    _cxaiQuizSkipped++;
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-                })
-            }
-            // 如果没有编辑器，但有textarea，直接使用textarea
-            else if (jdTextareas && jdTextareas.length > 0) {
-                // 检查是否已作答
-                if ($(jdTextareas[0]).val() && $(jdTextareas[0]).val().trim() !== '' && !cxai_isRedoMode()) {
-                    cxai_logger(index + 1 + '简答题已作答，准备切换下一题', 'green')
-                    jdIsAnswered = true
-                    setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, 30)
-                } else {
-                    cxai_getAnswer(_type, _question).then((agrs) => {
-                        agrs = String(agrs);
-                        if (agrs === '暂无答案') {
-                            _cxaiQuizSkipped++;
-                            cxai_logger('AI无法匹配答案，请手动完成', 'red')
-                        } else {
-                            $(jdTextareas[0]).val(agrs)
-                            $(jdTextareas[0]).trigger('input').trigger('change')
-                            cxai_logger('简答题自动答题成功，准备切换下一题', 'green')
-                        }
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    }).catch((_e) => {
-                        _cxaiQuizSkipped++;
-                        cxai_logger('搜题失败，跳过此题', 'orange')
-                        setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-                    });
-                }
-            }
-            // 如果以上方法都失败
-            else {
-                cxai_logger('无法找到简答题输入区域，请手动完成', 'red')
-                setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
-            }
-            break
-        }
-        case 5: {
-            _cxaiQuizSkipped++;
-            cxai_getAnswer(_type, _question).then((agrs) => {
-                // cxaiCfg.sub = 0
-                cxai_logger('此类型题目无法区分单/多选，请手动选择答案', 'red')
-                setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-            }).catch((_e) => {
-                _cxaiQuizSkipped++;
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
+        case 4:
+        case 5:
+        case 6: {
+            var $quizTextQuestion = $(TimuList[index]);
+            var quizTextTargets = $quizTextQuestion.find('[data-editorindex]').length ? cxai_makeQuizFillTargets($quizTextQuestion, contextWindow) : cxai_makeFillTargets(cxai_findAnswerTextareas($quizTextQuestion));
+            var quizTextFormat = _type === 5 ? '根据题目要求完成写作，保留完整正文' : _type === 6 ? '根据题目要求完成翻译，保留完整正文' : '完整回答题目要求，保留必要步骤和换行';
+            cxai_answerTextControls(quizTextTargets, _type, { type: typeName || '简答题', question: _question, answer_format: quizTextFormat }, $quizTextQuestion.find('.Py-m1-title').first()).then(function (result) {
+                if (result.manual) return;
+                cxai_logger(result.alreadyAnswered ? '此题所有文本区域均已作答，准备下一题' : '文本答案写入已核对，准备下一题', 'green');
+                setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, result.alreadyAnswered ? 30 : cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_startDoQuizTimu(index, TimuList); }, 5000); return; }
+                if (error && error._cancelled && !error._needsReview) return;
+                cxai_markQuestionFailed(error && error.message || '文本题未完成，请手动核对', error);
+                if (error && error._needsReview && !error._writeVerificationFailed) setTimeout(function () { cxai_startDoQuizTimu(index + 1, TimuList); }, cxaiCfg.time);
             });
-            break
+            break;
         }
         default:
-            _cxaiQuizSkipped++;
-            cxai_logger('暂不支持处理此类型题目：' + questionFull.match(/.*?\[(.*?)]|$/)[1] + '，跳过！请手动作答。', 'red')
-            // cxaiCfg.sub = 0
+            cxai_markQuestionFailed('暂不支持此题型，已跳过，请手动核对：' + String(typeName || '未知题型'));
             setTimeout(() => { cxai_startDoQuizTimu(index + 1, TimuList) }, cxaiCfg.time)
             break
     }
@@ -6565,103 +8160,106 @@ function cxai_setupAutoRefresh() {
 }
 
 
-function cxai_startDoQuizCyWork(index, doms, quizWeb) {
-    if (cxai_isPaused()) {
-        if (!_cxaiPauseMsgShown) { cxai_logger('⏸ 任务已暂停，5 秒后重试...', 'warn'); _cxaiPauseMsgShown = true; }
-        setTimeout(() => { cxai_startDoQuizCyWork(index, doms, quizWeb) }, 5000);
-        return;
-    }
-    if (index === doms.length) {
-        cxai_logger('此页面全部测验已处理完毕！准备进行下一项任务')
-        setTimeout(cxai_missonStart, 5000)
-        return
-    }
-    cxai_logger('等待测验框架加载...', 'purple')
-    cxai_pollForElement(doms[index], 'iframe').then(element => {
-        let workIframe = element
-        if (!workIframe) {
-            setTimeout(() => { cxai_startDoQuizCyWork(index, doms, quizWeb) }, 5000)
-            return
-        }
-        let workStatus = $(workIframe).contents().find('.newTestCon .newTestTitle .testTit_status').text().trim()
-        if (!workStatus) {
-            _domList.splice(0, 1)
-            setTimeout(cxai_missonStart, 2000)
-            return
-        }
-        if (cxai_isRedoMode() && workStatus.indexOf("已完成") != -1) {
-            cxai_logger('测验：' + (index + 1) + ',重做模式下重新处理已完成测验', 'blue')
-            $(workIframe).attr('src', quizWeb)
-            cxai_getElement($(doms[index]).contents()[0], 'iframe[src="' + quizWeb + '"]').then((element) => {
-                setTimeout(() => { cxai_doQuizWork($(element).contents()) }, 3000)
-            });
-        } else if (workStatus.indexOf("待做") != -1 || workStatus.indexOf("待完成") != -1 || workStatus.indexOf("重做") != -1 || workStatus.indexOf("未达到") != -1) {
-            var isRedoStatus = workStatus.indexOf("重做") != -1 || workStatus.indexOf("未达到") != -1
-            cxai_logger('测验：' + (index + 1) + (isRedoStatus ? ',未达到及格线,准备重做...' : ',准备处理此测验...'), 'purple')
-            $(workIframe).attr('src', quizWeb)
-            cxai_getElement($(doms[index]).contents()[0], 'iframe[src="' + quizWeb + '"]').then((element) => {
-                setTimeout(() => { cxai_doQuizWork($(element).contents()) }, 3000)
-            });
-        } else if (workStatus.indexOf('待批阅') != -1) {
-            cxai_mlist.splice(0, 1)
-            _domList.splice(0, 1)
-            cxai_logger('测验：' + (index + 1) + ',测验待批阅,跳过', 'red')
-            setTimeout(() => { cxai_startDoQuizCyWork(index + 1, doms, quizWeb) }, 5000)
-        } else {
-            cxai_mlist.splice(0, 1)
-            _domList.splice(0, 1)
-            cxai_logger('测验：' + (index + 1) + ',未知状态[' + workStatus + '],跳过', 'red')
-            setTimeout(() => { cxai_startDoQuizCyWork(index + 1, doms, quizWeb) }, 5000)
-        }
-    });
+function cxai_chapterWorkDocCurrent(doc, frame) {
+    if (!doc) return false;
+    try {
+        if (frame && (frame.isConnected === false || cxai_studyFrameDocument(frame) !== doc)) return false;
+        return !doc.defaultView || !doc.defaultView.document || doc.defaultView.document === doc;
+    } catch (_) { return false; }
 }
 
-
-function cxai_startDoCyWork(index, doms) {
-    if (cxai_isPaused()) {
-        if (!_cxaiPauseMsgShown) { cxai_logger('⏸ 任务已暂停，5 秒后重试...', 'warn'); _cxaiPauseMsgShown = true; }
-        setTimeout(() => { cxai_startDoCyWork(index, doms) }, 5000);
-        return;
-    }
-    if (index === doms.length) {
-        cxai_logger('此页面全部测验已处理完毕！准备进行下一项任务')
-        setTimeout(cxai_missonStart, 5000)
-        return
-    }
-    cxai_logger('等待测验框架加载...', 'purple')
-    cxai_pollForElement(doms[index], 'iframe').then(element => {
-        let workIframe = element
-        if (!workIframe) {
-            setTimeout(() => { cxai_startDoCyWork(index, doms) }, 5000)
-            return
-        }
-        let workStatus = $(workIframe).contents().find(".newTestCon .newTestTitle .testTit_status").text().trim()
-        if (!workStatus) {
-            _domList.splice(0, 1)
-            setTimeout(cxai_missonStart, 2000)
-            return
-        }
-        if (cxai_isRedoMode() && workStatus.indexOf("已完成") != -1) {
-            cxai_logger('测验：' + (index + 1) + ',重做模式下重新处理已完成测验', 'blue')
-            setTimeout(() => { cxai_doWork(index, doms, workIframe) }, 5000)
-        } else if (workStatus.indexOf("待做") != -1 || workStatus.indexOf("待完成") != -1 || workStatus.indexOf("重做") != -1 || workStatus.indexOf("未达到") != -1) {
-            var isRedoStatus = workStatus.indexOf("重做") != -1 || workStatus.indexOf("未达到") != -1
-            cxai_logger('测验：' + (index + 1) + (isRedoStatus ? ',未达到及格线,准备重做...' : ',准备处理此测验...'), 'purple')
-            setTimeout(() => { cxai_doWork(index, doms, workIframe) }, 5000)
-        } else if (workStatus.indexOf('待批阅') != -1) {
-            cxai_mlist.splice(0, 1)
-            _domList.splice(0, 1)
-            cxai_logger('测验：' + (index + 1) + ',测验待批阅,跳过', 'red')
-            setTimeout(() => { cxai_startDoCyWork(index + 1, doms) }, 5000)
-        } else {
-            cxai_mlist.splice(0, 1)
-            _domList.splice(0, 1)
-            cxai_logger('测验：' + (index + 1) + ',未知状态[' + workStatus + '],跳过', 'red')
-            setTimeout(() => { cxai_startDoCyWork(index + 1, doms) }, 5000)
-        }
-    });
+function cxai_resolveChapterWorkHost(index, doms) {
+    function isFrame(node) { return !!node && /^(?:IFRAME|FRAME)$/i.test(node.tagName || ''); }
+    if (isFrame(doms)) return doms;
+    var entry = doms && doms[index];
+    if (isFrame(entry)) return entry;
+    return entry && isFrame(entry[0]) ? entry[0] : null;
 }
 
+function cxai_findChapterWorkContentFrame(hostDoc) {
+    if (!hostDoc) return null;
+    var named = hostDoc.querySelector('iframe#frame_content');
+    if (named && named.isConnected !== false) return named;
+    var frames = hostDoc.querySelectorAll('iframe');
+    return frames.length === 1 && frames[0].isConnected !== false ? frames[0] : null;
+}
+
+function cxai_startChapterWork(index, doms, scope, quizWeb) {
+    if (!scope || !scope.active()) return;
+    var task = scope.task, hostFrame = cxai_resolveChapterWorkHost(index, doms);
+    var startedAt = Date.now(), timeout = 30000;
+    function retain(message) {
+        if (!scope.active()) return;
+        cxai_logger(message + '；已保留当前测验，请检查或刷新本页', 'orange');
+        scope.cancel('work_retained');
+    }
+    function waitForLoadedQuiz(frame, before) {
+        if (!scope.active()) return;
+        var doc = cxai_studyFrameDocument(frame), form = null;
+        try {
+            if (doc && doc !== before && doc.readyState === 'complete' && frame.isConnected !== false) {
+                form = doc.querySelector('.Wrappadding form .zquestions .Py-mian1');
+            }
+        } catch (_) {}
+        if (form) {
+            cxai_doQuizWork($(doc), scope);
+        } else if (Date.now() - startedAt < timeout) {
+            scope.timeout(function () { waitForLoadedQuiz(frame, before); }, 500);
+        } else retain('答题框架尚未就绪');
+    }
+    function waitForWorkStatus() {
+        if (!scope.active()) return;
+        var hostDoc = cxai_studyFrameDocument(hostFrame), frame, doc, status = '', desktop = false;
+        try {
+            frame = cxai_findChapterWorkContentFrame(hostDoc);
+            doc = cxai_studyFrameDocument(frame);
+            if (doc && doc.readyState === 'complete') {
+                var statusNode = doc.querySelector('.newTestCon .newTestTitle .testTit_status');
+                status = statusNode && String(statusNode.textContent || '').trim() || '';
+                desktop = !!doc.querySelector('.CeYan .TiMu');
+            }
+        } catch (_) {}
+        if (!status) {
+            if (Date.now() - startedAt < timeout) scope.timeout(waitForWorkStatus, 500);
+            else retain('测验状态尚未加载');
+            return;
+        }
+        var redo = cxai_isRedoMode() && status.indexOf('已完成') !== -1;
+        if (redo || /待做|待完成|重做|未达到/.test(status)) {
+            if (!desktop && quizWeb) {
+                startedAt = Date.now();
+                try { frame.setAttribute('src', quizWeb); }
+                catch (_) { retain('无法打开测验框架'); return; }
+                waitForLoadedQuiz(frame, doc);
+            } else if (desktop) {
+                scope.timeout(function () {
+                    if (cxai_studyFrameDocument(hostFrame) === hostDoc &&
+                        cxai_findChapterWorkContentFrame(hostDoc) === frame &&
+                        cxai_chapterWorkDocCurrent(doc, frame)) cxai_doWork(index, doms, frame, scope);
+                    else retain('测验框架已变化');
+                }, 5000);
+            } else if (Date.now() - startedAt < timeout) {
+                scope.timeout(waitForWorkStatus, 500);
+            } else {
+                retain('测验题目尚未加载');
+            }
+        } else if (/待批阅|已完成|已提交/.test(status)) {
+            cxai_logger('平台显示测验' + status, 'blue');
+            cxai_switchMission(task, scope);
+        } else retain('测验状态暂不明确[' + status + ']');
+    }
+    if (!hostFrame) { retain('未找到测验框架'); return; }
+    cxai_logger('等待测验框架加载...', 'purple');
+    waitForWorkStatus();
+}
+
+function cxai_startDoQuizCyWork(index, doms, quizWeb, scope) {
+    return cxai_startChapterWork(index, doms, scope, quizWeb);
+}
+
+function cxai_startDoCyWork(index, doms, scope) {
+    return cxai_startChapterWork(index, doms, scope);
+}
 
 function cxai_getElement(parent, selector, timeout = 0) {
     
@@ -6751,42 +8349,16 @@ function cxai_doHomeWork(index, TiMuList) {
     }
 
 
-    // Helper function for handling normal textareas
-    function handleNormalTextarea(textareaList, jdt, index, TiMuList) {
-        if (!textareaList || textareaList.length === 0) {
-            setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time);
-            return;
-        }
-        cxai_getAnswer(4, jdt).then((agrs) => {
-            $.each(textareaList, (i, t) => {
-                let _id = $(t).attr('id') || $(t).attr('name');
-                setTimeout(() => {
-                    try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                }, 300 + i * 200);
-            });
-            cxai_logger('自动答题成功，准备切换下一题', 'green');
-            setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time + 200 * textareaList.length);
-        }).catch((_e) => {
-            cxai_logger('搜题失败，跳过此题', 'orange')
-            setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-        });
-    }
+    if (cxai_handleAdvancedQuestion($(TiMuList[index]), { index: index, total: TiMuList.length }, function () {
+        setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, cxaiCfg.time);
+    })) return;
 
-    let typeName = $(TiMuList[index]).attr('typename');
-    let _type = ({
-        单选题: 0, 单项选择题: 0, 单选: 0,
-        多选题: 1, 多项选择题: 1, 多选: 1,
-        填空题: 2, 填空: 2,
-        判断题: 3, 是非题: 3, 判断: 3,
-        简答题: 4, 简答: 4, 问答题: 4, 名词解释: 4, 论述题: 4, 论述: 4,
-        计算题: 4, 计算: 4, 分录题: 4, 资料题: 4, 作图题: 4, 其他: 4, 其它: 4, 阅读理解: 4, 阅读: 4, 阅读题: 4, 理解题: 4, 完形填空: 4, 完形: 4, 综合题: 4,
-        写作题: 5,
-        翻译题: 6
-    })[typeName];
-    cxai_currentQuestionMeta = { index: index, total: TiMuList.length, typeName: typeName }
+    var homeTypeInfo = cxai_getExamPreviewType($(TiMuList[index]));
+    let typeName = homeTypeInfo.typeName;
+    let _type = homeTypeInfo.type;
     let _questionFull = $(TiMuList[index]).find('.mark_name').html()
     let _question = cxai_tidyQuestion(_questionFull).replace(/^[(].*?[)]/, '').trim()
-    cxai_currentQuestionMeta.questionText = _question
+    cxai_trackQuestion({ index: index, total: TiMuList.length, typeName: typeName, questionText: _question }, TiMuList[index]);
     let _a = []
     let _answerTmpArr, _textareaList
     var check_answer_flag = 0;
@@ -6821,386 +8393,87 @@ function cxai_doHomeWork(index, TiMuList) {
 
     switch (_type) {
         case 0: {
-            _answerTmpArr = $(TiMuList[index]).find('.stem_answer').find('.answer_p')
-
-            //遍历选项列表
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
+            cxai_runChoiceQuestion($(TiMuList[index]).find('.stem_answer .answer_p'), {
+                node: TiMuList[index], question: _question, type: 0, title: $(TiMuList[index]).find('.mark_name').first(),
+                next: function () { cxai_doHomeWork(index + 1, TiMuList); },
+                retry: function () { cxai_doHomeWork(index, TiMuList); }
             });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '单选题', question: _question, options: mergedAnswers.split('|') })
-            //判断题目是否已作答
-            var _redoLogged = false;
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                if (($(_answerTmpArr[i]).parent().find('span').attr('class') || '').indexOf('check_answer') == -1) {
-                    //没有被选择
-                } else {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green')
-                        check_answer_flag = 1;
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30)
-                    } else {
-                        if (!_redoLogged) { cxai_logger(index + 1 + '此题已作答，重做模式下重新作答', 'blue'); _redoLogged = true; }
-                        // 重做模式：先取消已选选项
-
-                        $(_answerTmpArr[i]).click()
-                                        }
-                    break
-                }
-            }
-            if (check_answer_flag === 0) {
-                // 先构建选项数组，供后续使用
-                $.each(_answerTmpArr, (i, t) => {
-                    _a.push(cxai_tidyStr($(t).html()))
-                })
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs)
-                    if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                        let timuele = $(TiMuList[index]).find('.mark_name')
-                        timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                    }
-                    let _i = cxaiMatchByLetter(agrs, _a.length);
-                    if (_i === -1) { _i = _a.findIndex(function(item) { return item === agrs; }); }
-                    if (_i === -1) { _i = cxai_findBestFuzzyMatch(_a, agrs, undefined, true); }
-                    if (_i === -1) { _i = cxaiFindAnswerIndex(_a, agrs); }
-                    if (_i === -1) {
-                        cxai_logger('AI未能完美匹配正确答案，请尝试更换更高级模型或手动选择，跳过此题', 'red')
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    } else {
-                        setTimeout(() => {
-                            let check = $(_answerTmpArr[_i]).parent().find('span').attr('class') || ''
-                            if (check.indexOf('check_answer') == -1) {
-                                $(_answerTmpArr[_i]).parent().click()
-                                                        }
-                            cxai_logger('自动答题成功，准备切换下一题', 'green')
-                            setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        }, 300)
-                    }
-                }).catch((_e) => {
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                });
-            }
-            break
+            break;
         }
-
         case 1: {
-            _answerTmpArr = $(TiMuList[index]).find('.stem_answer').find('.answer_p')
-            //遍历选项列表
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
+            cxai_runChoiceQuestion($(TiMuList[index]).find('.stem_answer .answer_p'), {
+                node: TiMuList[index], question: _question, type: 1, title: $(TiMuList[index]).find('.mark_name').first(),
+                next: function () { cxai_doHomeWork(index + 1, TiMuList); },
+                retry: function () { cxai_doHomeWork(index, TiMuList); }
             });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '多选题', question: _question, options: mergedAnswers.split('|'), answer_format: "用'|'分割多个答案" })
-            //判断题目是否已作答
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                if (($(_answerTmpArr[i]).parent().find('span').attr('class') || '').indexOf('check_answer') == -1) {
-                    //没有被选择
-                } else {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green')
-                        check_answer_flag = 1;
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30)
-                        break
-                    } else {
-                        cxai_logger(index + 1 + '此题已作答，重做模式下取消旧答案', 'blue')
-
-                        $(_answerTmpArr[i]).parent().click()
-                                            // 不break，继续取消其他已选选项
-                    }
-                }
-            }
-            if (check_answer_flag === 0) {
-                $.each(_answerTmpArr, (i, t) => {
-                    _a.push(cxai_tidyStr($(t).html()))
-                })
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs)
-                    if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                        let timuele = $(TiMuList[index]).find('.mark_name')
-                        timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                    }
-                    let _matchedIndices = cxaiMatchMultipleByLetter(agrs, _a.length);
-                    if (_matchedIndices.length === 0) {
-                        $.each(_a, function(i, t) {
-                            if (agrs.indexOf(_a[i]) !== -1) _matchedIndices.push(i);
-                        });
-                    }
-                    if (_matchedIndices.length === 0) {
-                        _matchedIndices = cxaiFindMultipleIndices(_a, agrs);
-                    }
-                    cxaiClickOptions(_answerTmpArr, _matchedIndices,
-                        function(idx) { $(_answerTmpArr[idx]).parent().click(); },
-                        function(idx) { return ($(_answerTmpArr[idx]).parent().find('span').attr('class') || '').indexOf('check_answer_dx') !== -1; }
-                    );
-                                    if (_matchedIndices.length === 0) {
-                        cxai_logger('AI未能匹配任何选项，请手动选择', 'red')
-                    } else {
-                        cxai_logger('自动答题成功，准备切换下一题', 'green')
-                    }
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time + _answerTmpArr.length * 600 + _matchedIndices.length * 600)
-                }).catch((_e) => {
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                });
-            }
-            break
+            break;
         }
         case 2: {
-            _question = cxai_buildPrompt({ type: '填空题', question: _question, answer_format: "用'|'分割多个答案" });
             _textareaList = cxai_findAnswerTextareas($(TiMuList[index]));
-            if (!_textareaList || _textareaList.length === 0) {
-                cxai_logger('未找到填空题输入区域，跳过此题', 'red');
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time);
-                break
+            if (!_textareaList || !_textareaList.length) {
+                cxai_markQuestionFailed('未找到填空题输入区域，请手动核对');
+                setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, cxaiCfg.time);
+                break;
             }
-            // 判断题目是否已作答（用 try/catch 防止 UE.getEditor 抛错；id 为空则回退 name）
-            let _id = $(_textareaList[0]).attr('id') || $(_textareaList[0]).attr('name');
-            let firstAnswered = false;
-            try {
-                if (_id && UE.getEditor(_id) && UE.getEditor(_id).getContent && UE.getEditor(_id).getContent() !== '') firstAnswered = true;
-            } catch (e) { firstAnswered = false; }
-            if (firstAnswered && !cxai_isRedoMode()) {
-                cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green');
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30);
-            } else {
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    let _answerTmpArr = cxaiSplitFillAnswers(agrs, _textareaList.length);
-                    $.each(_textareaList, (i, t) => {
-                        let _currentId = $(t).attr('id') || $(t).attr('name');
-                        let val = _answerTmpArr[i] !== undefined ? _answerTmpArr[i] : (_answerTmpArr[0] || agrs);
-                        setTimeout(() => {
-                            try { UE.getEditor(_currentId).setContent(val) } catch (e) { /* ignore */ }
-                        }, 300 + i * 200);
-                    });
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time + 200 * _textareaList.length);
-                    cxai_logger('自动答题成功，准备切换下一题', 'green');
-                }).catch((_e) => {
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                });
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete(_textareaList)) {
+                cxai_logger((index + 1) + ' 此题所有空均已作答，跳过', 'green');
+                setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, 30);
+                break;
             }
-            break
+            _question = cxai_buildPrompt({ type: '填空题', question: _question, blank_count: _textareaList.length });
+            cxai_getAnswer(_type, _question).then(async function (answer) {
+                await cxai_writeFillAnswers(answer, _textareaList);
+                cxai_logger('填空题写入已核对，准备下一题', 'green');
+                setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_doHomeWork(index, TiMuList); }, 5000); return; }
+                if (error && error._cancelled && !error._paused) return;
+                cxai_markQuestionFailed(error && error.message || '填空题未完成，请手动核对', error);
+                if (error && error._writeVerificationFailed) return;
+                setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, cxaiCfg.time);
+            });
+            break;
         }
         case 3: {
-            _answerTmpArr = $(TiMuList[index]).find('.stem_answer').find('.answer_p')
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push($(t).text().trim())
+            cxai_runChoiceQuestion($(TiMuList[index]).find('.stem_answer .answer_p'), {
+                node: TiMuList[index], question: _question, type: 3, title: $(TiMuList[index]).find('.mark_name').first(),
+                next: function () { cxai_doHomeWork(index + 1, TiMuList); },
+                retry: function () { cxai_doHomeWork(index, TiMuList); }
             });
-            //判断题目是否已作答
-            var _redoLogged = false;
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                if (($(_answerTmpArr[i]).parent().find('span').attr('class') || '').indexOf('check_answer') == -1) {
-                    //没有被选择
-                } else {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(index + 1 + '此题已作答，准备切换下一题', 'green')
-                        check_answer_flag = 1;
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30)
-                    } else {
-                        if (!_redoLogged) { cxai_logger(index + 1 + '此题已作答，重做模式下重新作答', 'blue'); _redoLogged = true; }
-
-                        $(_answerTmpArr[i]).parent().click()
-                                        }
-                    break
-                }
-            }
-            if (check_answer_flag === 0) {
-                _question = cxai_buildPrompt({ type: '判断题', question: _question, answer_format: "只回答正确或错误" })
-                cxai_getAnswer(_type, _question).then((agrs) => {
-                    agrs = String(agrs)
-                    if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                        let timuele = $(TiMuList[index]).find('.mark_name')
-                        timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                    }
-                    let judgeResult = cxai_parseJudgeAnswer(agrs)
-                    if (judgeResult === null) {
-                        cxai_logger('答案匹配出错，准备切换下一题', 'red')
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-                    let _i = cxai_findJudgeOptionIndex(_a, judgeResult === 'true')
-                    if (_i === -1) {
-                        cxai_logger('未匹配到正确选项，跳过', 'red')
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                        return
-                    }
-                    setTimeout(() => {
-                        let check = $(_answerTmpArr[_i]).parent().find('span').attr('class') || ''
-                        if (check.indexOf('check_answer') == -1) {
-                            $(_answerTmpArr[_i]).parent().click()
-                                                }
-                        cxai_logger('自动答题成功，准备切换下一题', 'green')
-                        setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time))
-                    }, 300)
-                }).catch((_e) => {
-                    cxai_logger('搜题失败，跳过此题', 'orange')
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                });
-            }
-            break
+            break;
         }
-        case 4: {
-            let _answerEle = cxai_findAnswerTextareas($(TiMuList[index]))
-            if (!_answerEle || _answerEle.length === 0) {
-                cxai_logger((index + 1) + ' 未找到文本作答区域，跳过此题', 'red')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                break
-            }
-            let _isAnswered4 = false
-            $.each(_answerEle, function (i, t) {
-                let _eid = $(t).attr('id') || $(t).attr('name')
-                try { if (_eid && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') _isAnswered4 = true } catch (e) { /* ignore */ }
-            })
-            if (_isAnswered4 && !cxai_isRedoMode()) {
-                cxai_logger((index + 1) + ' 此题已作答，准备切换下一题', 'green')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30)
-                break
-            }
-            let jdt = cxai_buildPrompt({ type: typeName || '简答题', question: _question, answer_format: "用50字简要回答" })
-            cxai_getAnswer(_type, jdt).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[index]).find('.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                $.each(_answerEle, (i, t) => {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(() => {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200);
-                });
-                cxai_logger('自动答题成功，准备切换下一题', 'green')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time + 200 * _answerEle.length);
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-            });
-            break
-        }
-        case 5: {
-            let _answerEle5 = cxai_findAnswerTextareas($(TiMuList[index]))
-            if (!_answerEle5 || _answerEle5.length === 0) {
-                cxai_logger((index + 1) + ' 未找到写作题文本框，跳过此题', 'red')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                break
-            }
-            // 已作答检测
-            let _isAnswered5 = false
-            $.each(_answerEle5, function (i, t) {
-                let _eid = $(t).attr('id') || $(t).attr('name')
-                try { if (_eid && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') _isAnswered5 = true } catch (e) { /* ignore */ }
-            });
-            if (_isAnswered5 && !cxai_isRedoMode()) {
-                cxai_logger((index + 1) + ' 此题已作答，准备切换下一题', 'green')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30)
-                break
-            }
-            let jdt5 = cxai_buildPrompt({ type: typeName || '写作题', question: _question, answer_format: "用英文根据题目进行写作" })
-            cxai_getAnswer(_type, jdt5).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[index]).find('.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                $.each(_answerEle5, (i, t) => {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(() => {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200);
-                });
-                cxai_logger('自动答题成功，准备切换下一题', 'green')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time + 200 * _answerEle5.length);
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-            });
-            break
-        }
+        case 4:
+        case 5:
         case 6: {
-            let _answerEle6 = cxai_findAnswerTextareas($(TiMuList[index]))
-            if (!_answerEle6 || _answerEle6.length === 0) {
-                cxai_logger((index + 1) + ' 未找到翻译题文本框，跳过此题', 'red')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                break
-            }
-            // 已作答检测
-            let _isAnswered6 = false
-            $.each(_answerEle6, function (i, t) {
-                let _eid = $(t).attr('id') || $(t).attr('name')
-                try { if (_eid && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') _isAnswered6 = true } catch (e) { /* ignore */ }
+            var homeTextFields = cxai_findAnswerTextareas($(TiMuList[index]));
+            var homeTextFormat = _type === 5 ? '根据题目要求完成写作，保留完整正文' : _type === 6 ? '根据题目要求完成翻译，保留完整正文' : '完整回答题目要求，保留必要步骤和换行';
+            cxai_answerTextControls(homeTextFields, _type, { type: typeName || '简答题', question: _question, answer_format: homeTextFormat }, $(TiMuList[index]).find('.mark_name').first()).then(function (result) {
+                if (result.manual) return;
+                cxai_logger(result.alreadyAnswered ? '此题所有文本区域均已作答，准备下一题' : '文本答案写入已核对，准备下一题', 'green');
+                setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, result.alreadyAnswered ? 30 : cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_doHomeWork(index, TiMuList); }, 5000); return; }
+                if (error && error._cancelled && !error._paused) return;
+                cxai_markQuestionFailed(error && error.message || '文本题未完成，请手动核对', error);
             });
-            if (_isAnswered6 && !cxai_isRedoMode()) {
-                cxai_logger((index + 1) + ' 此题已作答，准备切换下一题', 'green')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, 30)
-                break
-            }
-            let jdt6 = cxai_buildPrompt({ type: typeName || '翻译题', question: _question, answer_format: "中文英文互译" })
-            cxai_getAnswer(_type, jdt6).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[index]).find('.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                $.each(_answerEle6, (i, t) => {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(() => {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200);
-                });
-                cxai_logger('自动答题成功，准备切换下一题', 'green')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time + 200 * _answerEle6.length);
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-            });
-            break
+            break;
         }
         default: {
-            if (_type === undefined) {
-                cxai_logger('无法识别题型：' + typeName + '，跳过此题', 'red')
-                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-            } else {
-                // 尝试获取文本输入区域
-                _textareaList = $(TiMuList[index]).find('.stem_answer').find('textarea, .subEditor textarea, .divText textarea, .eidtDiv textarea, .divText .edui-editor, textarea[name^="answerEditor"]');
-                if (_textareaList && _textareaList.length > 0) {
-                    cxai_logger('检测到文本输入区域，尝试回答', 'green');
-                    let jdt = cxai_buildPrompt({ type: typeName || '未知题型', question: _question, answer_format: "请根据题目作答" })
-
-                    // 检查是否有富文本编辑器特有的textarea
-                    let editorTextareas = $(TiMuList[index]).find('.stem_answer textarea[name^="answerEditor"]');
-                    if (editorTextareas && editorTextareas.length > 0) {
-                        // 使用富文本编辑器ID
-                        let editorId = $(editorTextareas[0]).attr('id');
-                        if (editorId) {
-                            cxai_getAnswer(_type || 4, jdt).then((agrs) => {
-                                setTimeout(() => { UE.getEditor(editorId).setContent(agrs) }, 300);
-                                cxai_logger('使用富文本编辑器ID回答成功，准备切换下一题', 'green');
-                                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, (agrs && agrs._instant ? 30 : cxaiCfg.time));
-                            }).catch((_e) => {
-                                cxai_logger('搜题失败，跳过此题', 'orange')
-                                setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time)
-                            });
-                        } else {
-                            cxai_logger('找到富文本编辑器但无法获取ID，改用普通方法', 'yellow');
-                            // 如果没有ID，退回到常规处理
-                            handleNormalTextarea(_textareaList, jdt, index, TiMuList);
-                        }
-                    } else {
-                        // 处理普通文本输入区域
-                        handleNormalTextarea(_textareaList, jdt, index, TiMuList);
-                    }
-
-
-                } else {
-                    cxai_logger('无法处理此题型：' + typeName + '，跳过此题', 'red');
-                    setTimeout(() => { cxai_doHomeWork(index + 1, TiMuList) }, cxaiCfg.time);
-                }
+            var fallbackFields = cxai_findAnswerTextareas($(TiMuList[index]));
+            if (!fallbackFields.length) {
+                cxai_markQuestionFailed('未找到与此题对应的答题控件，请手动核对');
+                return;
             }
+            cxai_answerTextControls(fallbackFields, 4, { type: typeName || '未知题型', question: _question },
+                $(TiMuList[index]).find('.mark_name').first()).then(function (result) {
+                if (result.manual) return;
+                setTimeout(function () { cxai_doHomeWork(index + 1, TiMuList); }, cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_doHomeWork(index, TiMuList); }, 5000); return; }
+                if (error && error._cancelled) return;
+                cxai_markQuestionFailed(error && error.message || '文本题写入未确认，请手动核对', error);
+            });
+            break;
         }
     }
 }
@@ -7246,8 +8519,8 @@ function cxai_getQuizPracticeOptions($item) {
 
 function cxai_getQuizPracticeFillInputs($item) {
     return $item.find('input.ofl-ipt, .option-fill-list input, .option-fill-list textarea').filter(function () {
-        return !this.disabled
-    })
+        return !this.disabled && !this.readOnly && (this.tagName === 'TEXTAREA' || /^(?:text|search|number|tel|url|email)$/.test(String(this.type || 'text').toLowerCase()));
+    });
 }
 
 function cxai_getQuizPracticeTextarea($item) {
@@ -7258,14 +8531,11 @@ function cxai_getQuizPracticeTextarea($item) {
 
 function cxai_isQuizPracticeAnswered($item, type) {
     if (type === 0 || type === 1 || type === 3) {
-        return $item.find('.option-list > li.active, .option-list > li.selected, .option-list > li.checked').length > 0
+        var count = cxai_selectedOptionCount($item.find('.option-list > li'), true);
+        return type === 1 ? count > 0 : count === 1;
     }
     if (type === 2) {
-        var hasFill = false
-        cxai_getQuizPracticeFillInputs($item).each(function () {
-            if ($.trim($(this).val() || '')) hasFill = true
-        })
-        return hasFill
+        return cxai_fillFieldsComplete(cxai_getQuizPracticeFillInputs($item));
     }
     if (type === 4) return $.trim(cxai_getQuizPracticeTextarea($item).val() || '') !== ''
     return false
@@ -7327,27 +8597,9 @@ function cxai_getQuizPracticeSubmitButton() {
 
 // 选项文本 → 索引匹配（字母 → 精确 → 模糊），随堂练习与子题共用
 function cxai_matchOptionIndexes(optionTexts, answer, isMultiple) {
-    var indexes = []
-    var ans = String(answer == null ? '' : answer).trim()
-    if (!ans) return indexes
-    var letterIdx = isMultiple ? cxaiMatchMultipleByLetter(ans, optionTexts.length) : cxaiMatchByLetter(ans, optionTexts.length)
-    if (letterIdx !== -1 && letterIdx != null) {
-        return Array.isArray(letterIdx) ? letterIdx.slice() : [letterIdx]
-    }
-    if (isMultiple) {
-        var parts = ans.split('|').map(function (s) { return s.trim() }).filter(Boolean)
-        if (parts.length === 0) parts = [ans]
-        parts.forEach(function (part) {
-            var idx = optionTexts.findIndex(function (t) { return String(t).trim() === part })
-            if (idx >= 0 && indexes.indexOf(idx) === -1) indexes.push(idx)
-        })
-        if (indexes.length === 0) indexes = cxai_findFuzzyMatchMultiple(optionTexts, ans)
-    } else {
-        var i = optionTexts.findIndex(function (t) { return String(t).trim() === ans })
-        if (i === -1) i = cxai_findBestFuzzyMatch(optionTexts, ans, undefined, true)
-        if (i >= 0) indexes = [i]
-    }
-    return indexes
+    if (isMultiple) return cxaiFindMultipleIndices(optionTexts, answer);
+    var idx = cxaiFindAnswerIndex(optionTexts, answer);
+    return idx >= 0 ? [idx] : [];
 }
 
 function cxai_continueQuizPractice(index, questions, state) {
@@ -7360,10 +8612,18 @@ function cxai_continueQuizPractice(index, questions, state) {
 function cxai_finishQuizPractice(state) {
     cxai_logger('随堂练习处理完成，共 ' + state.total + ' 题，已作答 ' + state.answered + ' 题，失败 ' + state.failed + ' 题', state.failed ? 'orange' : 'green')
     var autoSubmit = localStorage.getItem('cxaiSetting.sub') === 'true'
-    var forceSubmit = localStorage.getItem('cxaiSetting.force') === 'true'
-    if (!autoSubmit && !forceSubmit) {
+    var forceSubmit = autoSubmit && localStorage.getItem('cxaiSetting.force') === 'true'
+    if (!autoSubmit || localStorage.getItem('cxaiSetting.searchEnabled') === 'false') {
         cxai_logger('随堂练习未开启自动提交，已保留当前作答', 'blue')
         return
+    }
+    if (state.needsReview > 0) {
+        cxai_logger('随堂练习含待人工核对的题目，已保留当前作答', 'orange');
+        return;
+    }
+    if (state.writeUnverified > 0) {
+        cxai_logger('至少一道题的控件回读未确认，已停止自动提交，请核对页面', 'orange');
+        return;
     }
     if (state.failed > 0 && !forceSubmit) {
         cxai_logger('存在未完成题目，已停止提交；如需强制提交请开启「测验强制提交」', 'orange')
@@ -7376,7 +8636,7 @@ function cxai_finishQuizPractice(state) {
     }
     try {
         $submit.get(0).click()
-        cxai_logger('已提交随堂练习', 'green')
+        cxai_logger('已点击随堂练习提交入口，请核对页面是否收到提交回执', 'blue')
     } catch (_) {
         cxai_logger('随堂练习提交按钮点击失败，请手动提交', 'red')
     }
@@ -7388,7 +8648,12 @@ function cxai_doQuizPractice(index, questions, state) {
         return
     }
     if (index >= questions.length) {
-        setTimeout(function () { cxai_finishQuizPractice(state) }, 500)
+        var doneContext = cxai_captureQuestionContext(questions[questions.length - 1]);
+        setTimeout(function finishWhenCurrent() {
+            if (!doneContext.current()) return;
+            if (cxai_isPaused()) { setTimeout(finishWhenCurrent, 500); return; }
+            cxai_finishQuizPractice(state);
+        }, 500);
         return
     }
     var $item = $(questions[index])
@@ -7398,93 +8663,59 @@ function cxai_doQuizPractice(index, questions, state) {
         return
     }
     var typeInfo = cxai_getQuizPracticeType($item)
-    cxai_currentQuestionMeta = { index: index, total: questions.length, typeName: typeInfo.name }
+    cxai_trackQuestion({ index: index, total: questions.length, typeName: typeInfo.name }, $item[0]);
     if (typeInfo.type < 0) {
         state.failed++
+        cxai_answerStage('failed', '题型未识别');
         cxai_logger('第' + (index + 1) + '题题型未识别，已跳过', 'red')
         cxai_continueQuizPractice(index + 1, questions, state)
         return
     }
     if (!cxai_isRedoMode() && cxai_isQuizPracticeAnswered($item, typeInfo.type)) {
         state.answered++
+        cxai_answerStage('skipped', '保留已有作答');
         cxai_logger('第' + (index + 1) + '题已作答，已跳过', 'blue')
         cxai_continueQuizPractice(index + 1, questions, state)
         return
     }
-    var question = cxai_getQuizPracticeQuestionText($item)
-    var options = cxai_getQuizPracticeOptions($item)
-    var prompt
-    if (typeInfo.type === 0 || typeInfo.type === 1 || typeInfo.type === 3) {
-        if (options.length === 0) {
-            state.failed++
-            cxai_logger('第' + (index + 1) + '题未找到选项，已跳过', 'red')
-            cxai_continueQuizPractice(index + 1, questions, state)
-            return
-        }
-        if (typeInfo.type === 0) prompt = cxai_buildPrompt({ type: '单选题', question: question, options: options, answer_format: '只回答一个选项字母或选项内容' })
-        else if (typeInfo.type === 1) prompt = cxai_buildPrompt({ type: '多选题', question: question, options: options, answer_format: "用'|'分割多个答案，或回答选项字母" })
-        else prompt = cxai_buildPrompt({ type: '判断题', question: question, options: options, answer_format: '只回答正确或错误，或回答选项字母' })
-    } else if (typeInfo.type === 2) {
-        prompt = cxai_buildPrompt({ type: '填空题', question: question, answer_format: "多个填空内容用'|'分隔" })
-    } else {
-        prompt = cxai_buildPrompt({ type: '简答题', question: question })
+    var question = cxai_getQuizPracticeQuestionText($item);
+    cxai_currentQuestionMeta.questionText = question;
+    var context = cxai_captureQuestionContext($item[0]);
+    function advance() {
+        if (context.current()) cxai_continueQuizPractice(index + 1, questions, state);
     }
-    cxai_getAnswer(typeInfo.type, prompt).then(function (answer) {
-        cxai_appendQuizPracticeAnswer($item, answer)
-        var applied = false
-        if (typeInfo.type === 0 || typeInfo.type === 1 || typeInfo.type === 3) {
-            var indexes = []
-            if (typeInfo.type === 3) {
-                var judgeAnswer = cxai_parseJudgeAnswer(answer)
-                var judgeIndex = judgeAnswer === null ? -1 : cxai_findJudgeOptionIndex(options, judgeAnswer === 'true')
-                if (judgeIndex !== -1) indexes = [judgeIndex]
-            }
-            if (indexes.length === 0) indexes = cxai_matchOptionIndexes(options, answer, typeInfo.type === 1)
-            if (typeInfo.type !== 1) indexes = indexes.slice(0, 1)
-            if (indexes.length === 0) {
-                state.failed++
-                cxai_logger('第' + (index + 1) + '题未能匹配到选项，已跳过', 'red')
-            } else {
-                cxai_setQuizPracticeOptionState($item.find('.option-list > li'), indexes)
-                applied = true
-                state.answered++
-            }
-        } else if (typeInfo.type === 2) {
-            var $inputs = cxai_getQuizPracticeFillInputs($item)
-            var parts = $inputs.length === 1 ? [String(answer || '').trim()] : cxaiSplitFillAnswers(answer, $inputs.length)
-            if ($inputs.length > 1 && parts.length < $inputs.length) {
-                var ws = String(answer || '').split(/\s+/).filter(Boolean)
-                if (ws.length >= $inputs.length) parts = ws
-            }
-            if ($inputs.length === 0) {
-                state.failed++
-                cxai_logger('第' + (index + 1) + '题未找到填空输入框，已跳过', 'red')
-            } else {
-                $inputs.each(function (inputIndex) {
-                    var value = parts[inputIndex] != null ? parts[inputIndex] : (parts.length === 1 ? parts[0] : '')
-                    cxai_setQuizPracticeValue($(this), value)
-                })
-                applied = true
-                state.answered++
-            }
-        } else {
-            var $textarea = cxai_getQuizPracticeTextarea($item)
-            if ($textarea.length === 0) {
-                state.failed++
-                cxai_logger('第' + (index + 1) + '题未找到作答输入框，已跳过', 'red')
-            } else {
-                cxai_setQuizPracticeValue($textarea, answer)
-                applied = true
-                state.answered++
-            }
+    function fail(error) {
+        if (!context.current() || error && error._cancelled && !error._paused && !error._needsReview) return;
+        if (error && error._paused) {
+            setTimeout(function () { if (context.current()) cxai_doQuizPractice(index, questions, state); }, 5000);
+            return;
         }
-        if (applied) cxai_logger('第' + (index + 1) + '题作答完成', 'green')
-        cxai_continueQuizPractice(index + 1, questions, state)
-    }).catch(function () {
-        state.failed++
-        cxai_continueQuizPractice(index + 1, questions, state)
-    })
+        state.failed++;
+        if (error && error._needsReview) state.needsReview = (state.needsReview || 0) + 1;
+        if (error && error._writeVerificationFailed) state.writeUnverified = (state.writeUnverified || 0) + 1;
+        var message = error && error.message || '题目未能核对';
+        cxai_answerStage('failed', message, context.meta);
+        cxai_logger('第' + (index + 1) + '题：' + message, 'orange');
+        advance();
+    }
+    var choice = typeInfo.type === 0 || typeInfo.type === 1 || typeInfo.type === 3;
+    var job = choice ? cxai_reviewChoiceAnswer($item.find('.option-list > li'), {
+        type: typeInfo.type, question: question, texts: cxai_getQuizPracticeOptions($item), direct: true, context: context
+    }) : cxai_answerTextControls(typeInfo.type === 2 ? cxai_getQuizPracticeFillInputs($item) : cxai_getQuizPracticeTextarea($item), typeInfo.type, {
+        type: typeInfo.type === 2 ? '填空题' : '简答题',
+        question: question,
+        blank_count: typeInfo.type === 2 ? cxai_getQuizPracticeFillInputs($item).length : undefined
+    }, $item.find('.question-name').first());
+    return job.then(function (result) {
+        if (!context.current()) return;
+        if (result.manual) return fail(new Error('仅展示答案，等待手动核对'));
+        if (result.alreadyAnswered) cxai_answerStage('skipped', '保留已有作答', context.meta);
+        state.answered++;
+        cxai_logger('第' + (index + 1) + '题：' + (result.alreadyAnswered ? '保留已有作答' : '已核对控件结果'), 'green');
+        advance();
+    }).catch(fail);
 }
+
 
 function cxai_missonQuizPractice() {
     if (_cxaiQuizPracticeRunning) return
@@ -7494,7 +8725,7 @@ function cxai_missonQuizPractice() {
         return
     }
     _cxaiQuizPracticeRunning = true
-    var state = { total: questions.length, answered: 0, failed: 0 }
+    var state = { total: questions.length, answered: 0, failed: 0, writeUnverified: 0 }
     cxai_logger('检测到随堂练习，共 ' + questions.length + ' 题，开始处理', 'green')
     cxai_doQuizPractice(0, questions, state)
 }
@@ -7505,157 +8736,121 @@ function cxai_missonQuizPractice() {
 //  大题背景 + 逐小题作答，供作业 / 测验 / 考试 / 整卷预览复用
 // ═══════════════════════════════════════════════════════════════════════════════
 
-function cxai_processSubQuestions(subIndex, $subQuestions, parentQuestion, getDelay, onComplete) {
+function cxai_subOptionSelected(node) {
+    var $node = $(node);
+    var row = node && node.parentElement;
+    if (node && (node.getAttribute || node.querySelector)) {
+        var native = row && row.querySelector ? row.querySelector('input[type="radio"], input[type="checkbox"]') : null;
+        if (native && typeof native.checked === 'boolean') return native.checked;
+        return cxai_optionElementSelected(node) || cxai_optionElementSelected(row);
+    }
+    if ($node.attr('aria-checked') === 'true' || $node.prop('checked')) return true;
+    var cls = ($node.attr('class') || '') + ' ' + ($node.parent().attr('class') || '') + ' ' + ($node.parent().find('span').attr('class') || '');
+    return /(?:^|\s)(?:check_answer(?:_dx)?|cur|selected|checked|active)(?=\s|$)/.test(cls);
+}
+
+function cxai_processSubQuestions(subIndex, $subQuestions, parentQuestion, getDelay, onComplete, allAnswered) {
+    allAnswered = allAnswered !== false;
     if (cxai_isPaused()) {
-        setTimeout(function () { cxai_processSubQuestions(subIndex, $subQuestions, parentQuestion, getDelay, onComplete) }, 5000)
-        return
+        setTimeout(function () { cxai_processSubQuestions(subIndex, $subQuestions, parentQuestion, getDelay, onComplete, allAnswered); }, 5000);
+        return;
     }
-    var delay = typeof getDelay === 'function' ? Number(getDelay()) : Number(cxaiCfg.time)
-    if (!isFinite(delay) || delay < 300) delay = 2500
-
+    var delay = typeof getDelay === 'function' ? Number(getDelay()) : Number(cxaiCfg.time);
+    if (!isFinite(delay) || delay < 0) delay = 2500;
     if (subIndex >= $subQuestions.length) {
-        cxai_logger('该大题所有子题已处理完毕，准备切换下一题', 'green')
-        if (typeof onComplete === 'function') setTimeout(onComplete, delay)
-        return
+        cxai_logger(allAnswered ? '该大题所有子题已完成' : '该大题仍有未完成子题，请手动核对', allAnswered ? 'green' : 'orange');
+        if (typeof onComplete === 'function') setTimeout(function () { onComplete(allAnswered); }, delay);
+        return;
     }
-
-    var $subQ = $($subQuestions[subIndex])
-    var nextSub = function () {
-        setTimeout(function () { cxai_processSubQuestions(subIndex + 1, $subQuestions, parentQuestion, getDelay, onComplete) }, delay)
-    }
-
-    var subQuestionText = ($subQ.find('.reader_answer_tit').text() || '').replace(/^\(\d+\)\s*/, '').trim()
-    if (!subQuestionText) subQuestionText = ($subQ.find('.mark_name').text() || '').replace(/^\(\d+\)\s*/, '').trim()
-    var fullQuestion = '[大题背景]\n' + parentQuestion + '\n\n[小题]\n' + subQuestionText
-
-    // 题型判定：qtype 属性优先，回退到 .read_type 文本
-    var subType
-    var subTypeVal = parseInt($subQ.attr('qtype'), 10)
-    var readTypeText = ($subQ.find('.read_type').text() || '').trim()
-    if (!isNaN(subTypeVal)) subType = subTypeVal
-    else if (readTypeText.indexOf('单选') !== -1) subType = 0
-    else if (readTypeText.indexOf('多选') !== -1) subType = 1
-    else if (readTypeText.indexOf('填空') !== -1) subType = 2
-    else if (readTypeText.indexOf('判断') !== -1) subType = 3
-    else if (/简答|问答|论述|名词解释|计算|材料|写作|翻译/.test(readTypeText)) subType = 4
-
-    if (subType === undefined) {
-        cxai_logger('子题 ' + (subIndex + 1) + ' 题型未识别，跳过', 'red')
-        return nextSub()
-    }
-
-    var $options = $subQ.find('.answerBg .answer_p')
-    if ($options.length === 0) $options = $subQ.find('.stem_answer .answer_p')
-    var $subTextareas = $subQ.find('textarea, .subEditor textarea, .divText textarea, textarea[name^="answerEditor"]')
-
-    // 已作答判定（重做模式下忽略）
-    var hasAnswered = false
-    if (subType === 0 || subType === 1 || subType === 3) {
-        for (var i = 0; i < $options.length; i++) {
-            var cls = $($options[i]).parent().find('span').attr('class') || ''
-            if (cls.indexOf('check_answer') !== -1) { hasAnswered = true; break }
+    var $subQ = $($subQuestions[subIndex]);
+    var parentMeta = cxai_currentQuestionMeta;
+    function nextSub(success, alreadyMarked, failure) {
+        if (success === false) {
+            allAnswered = false;
+            if (!alreadyMarked) cxai_markQuestionFailed(failure && failure.message, failure);
         }
-    } else {
-        $subTextareas.each(function () {
-            var eid = $(this).attr('id') || $(this).attr('name')
-            try {
-                if (eid && typeof UE !== 'undefined' && UE && UE.getEditor(eid) && UE.getEditor(eid).getContent && UE.getEditor(eid).getContent() !== '') hasAnswered = true
-            } catch (e) {
-                if ($(this).val() && String($(this).val()).trim() !== '') hasAnswered = true
-            }
-        })
+        cxai_currentQuestionMeta = parentMeta;
+        setTimeout(function () { cxai_processSubQuestions(subIndex + 1, $subQuestions, parentQuestion, getDelay, onComplete, allAnswered); }, delay);
     }
+    function failed(error) {
+        if (error && error._paused) {
+            cxai_currentQuestionMeta = parentMeta;
+            setTimeout(function () { cxai_processSubQuestions(subIndex, $subQuestions, parentQuestion, getDelay, onComplete, allAnswered); }, 5000);
+            return;
+        }
+        if (error && error._cancelled) {
+            cxai_currentQuestionMeta = parentMeta;
+            return;
+        }
+        nextSub(false, false, error);
+    }
+    var subQuestionText = ($subQ.find('.reader_answer_tit').text() || $subQ.find('.mark_name').text() || '').replace(/^\(\d+\)\s*/, '').trim();
+    var fullQuestion = '[大题背景]\n' + parentQuestion + '\n\n[小题]\n' + subQuestionText;
+    if (typeof cxai_handleAdvancedQuestion === 'function' && cxai_handleAdvancedQuestion($subQ, { question: fullQuestion }, function (ok) { nextSub(ok, !ok); })) return;
+    var subType;
+    var subTypeVal = parseInt($subQ.attr('qtype'), 10);
+    var readTypeText = ($subQ.find('.read_type').text() || '').trim();
+    if ([0, 1, 2, 3].indexOf(subTypeVal) !== -1) subType = subTypeVal;
+    else if ([4, 5, 6, 7, 8, 9, 10].indexOf(subTypeVal) !== -1) subType = 4;
+    else if (/单选/.test(readTypeText)) subType = 0;
+    else if (/多选/.test(readTypeText)) subType = 1;
+    else if (/填空/.test(readTypeText)) subType = 2;
+    else if (/判断/.test(readTypeText)) subType = 3;
+    else if (/简答|问答|论述|名词解释|计算|材料|写作|翻译/.test(readTypeText)) subType = 4;
+    if (subType === undefined) return failed(new Error('题型未识别'));
+    var $options = $subQ.find('.answerBg .answer_p');
+    if (!$options.length) $options = $subQ.find('.stem_answer .answer_p');
+    var $subTextareas = $subQ.find('textarea, .subEditor textarea, .divText textarea, textarea[name^="answerEditor"]');
+    var hasAnswered = subType === 0 || subType === 1 || subType === 3 ? $options.toArray().some(cxai_subOptionSelected) : cxai_fillFieldsComplete($subTextareas);
     if (hasAnswered && !cxai_isRedoMode()) {
-        cxai_logger('子题 ' + (subIndex + 1) + ' 已作答，跳过', 'green')
-        setTimeout(function () { cxai_processSubQuestions(subIndex + 1, $subQuestions, parentQuestion, getDelay, onComplete) }, 30)
-        return
+        cxai_logger('子题 ' + (subIndex + 1) + ' 已作答，跳过', 'green');
+        return nextSub(true);
     }
-
-    var parentTypeName = $subQuestions.parent().parent().attr('typename') || '阅读理解'
-    var _prevMeta = cxai_currentQuestionMeta
     cxai_currentQuestionMeta = {
-        index: _prevMeta ? _prevMeta.index : null,
-        total: _prevMeta ? _prevMeta.total : null,
-        typeName: parentTypeName + ' 第' + (subIndex + 1) + '小题',
-        questionText: fullQuestion
-    }
-
-    if (subType === 0 || subType === 3) {
-        var optionTexts = []
-        $options.each(function () { optionTexts.push(cxai_tidyStr($(this).html()) || ($(this).text() || '').replace(/^[A-Z]\s*/, '').trim()) })
+        index: parentMeta ? parentMeta.index : null,
+        total: parentMeta ? parentMeta.total : null,
+        typeName: ($subQuestions.parent().parent().attr('typename') || '阅读理解') + ' 第' + (subIndex + 1) + '小题',
+        questionText: fullQuestion,
+        questionRoot: $subQ[0]
+    };
+    if (typeof cxai_setQuestionStage === 'function') cxai_setQuestionStage('identified');
+    if (subType === 0 || subType === 1 || subType === 3) {
+        if (!$options.length) return failed(new Error('未找到可选择的选项'));
+        var optionTexts = [];
+        $options.each(function () { optionTexts.push(cxai_tidyStr($(this).html()) || ($(this).text() || '').replace(/^[A-Z]\s*(?:[.、．:：)]\s*|\s+)/, '').trim()); });
         var prompt = cxai_buildPrompt({
-            type: subType === 0 ? '单选题' : '判断题',
+            type: subType === 0 ? '单选题' : subType === 1 ? '多选题' : '判断题',
             question: fullQuestion,
-            options: subType === 0 ? optionTexts : undefined,
-            answer_format: subType === 0 ? '只回答一个选项字母或选项内容' : '只回答正确或错误'
-        })
-        cxai_getAnswer(subType, prompt).then(function (agrs) {
-            var idx = -1
+            options: optionTexts,
+            answer_format: subType === 1 ? '只回答正确选项的大写字母，用|分隔' : subType === 3 ? '只回答正确或错误' : '只回答一个选项字母或选项全文'
+        });
+        cxai_getAnswer(subType, prompt).then(async function (answer) {
+            var indexes = [];
             if (subType === 3) {
-                var judgeResult = cxai_parseJudgeAnswer(agrs)
-                if (judgeResult !== null) idx = cxai_findJudgeOptionIndex(optionTexts, judgeResult === 'true')
-            } else {
-                var matched = cxai_matchOptionIndexes(optionTexts, agrs, false)
-                if (matched.length > 0) idx = matched[0]
-            }
-            if (idx === -1 || idx >= $options.length) {
-                cxai_logger('子题 ' + (subIndex + 1) + ' 未能匹配到选项，请手动选择', 'red')
-            } else {
-                var $opt = $($options[idx])
-                var _cls = $opt.parent().find('span').attr('class') || ''
-                if (_cls.indexOf('check_answer') === -1) $opt.parent().click()
-                cxai_logger('子题 ' + (subIndex + 1) + ' 答题成功', 'green')
-            }
-            nextSub()
-        }).catch(function () { nextSub() })
-    } else if (subType === 1) {
-        var multiTexts = []
-        $options.each(function () { multiTexts.push(cxai_tidyStr($(this).html()) || ($(this).text() || '').replace(/^[A-Z]\s*/, '').trim()) })
-        var mPrompt = cxai_buildPrompt({ type: '多选题', question: fullQuestion, options: multiTexts, answer_format: "用'|'分割多个答案，或回答选项字母" })
-        cxai_getAnswer(1, mPrompt).then(function (agrs) {
-            var idxs = cxai_matchOptionIndexes(multiTexts, agrs, true)
-            if (idxs.length === 0) {
-                cxai_logger('子题 ' + (subIndex + 1) + ' 未能匹配到选项，请手动选择', 'red')
-            } else {
-                idxs.forEach(function (i2) {
-                    if (i2 < 0 || i2 >= $options.length) return
-                    var $o = $($options[i2])
-                    var _c = $o.parent().find('span').attr('class') || ''
-                    if (_c.indexOf('check_answer') === -1) $o.parent().click()
-                })
-                cxai_logger('子题 ' + (subIndex + 1) + ' 答题成功', 'green')
-            }
-            nextSub()
-        }).catch(function () { nextSub() })
-    } else {
-        if ($subTextareas.length === 0) {
-            cxai_logger('子题 ' + (subIndex + 1) + ' 未找到填空/文本输入框，跳过', 'red')
-            return nextSub()
-        }
-        var tPrompt = cxai_buildPrompt({
-            type: subType === 2 ? '填空题' : '简答题',
-            question: fullQuestion,
-            answer_format: subType === 2 ? "用'|'分割多个答案" : '用50字简要回答'
-        })
-        cxai_getAnswer(subType, tPrompt).then(function (agrs) {
-            var parts = subType === 2 ? cxaiSplitFillAnswers(agrs, $subTextareas.length) : [agrs]
-            $subTextareas.each(function (i3) {
-                var el = this
-                var _currentId = $(el).attr('id') || $(el).attr('name')
-                var val = parts[i3] !== undefined ? parts[i3] : (parts[0] || agrs)
-                setTimeout(function () {
-                    try {
-                        if (_currentId && typeof UE !== 'undefined' && UE && UE.getEditor(_currentId)) UE.getEditor(_currentId).setContent(val)
-                        else $(el).val(val)
-                    } catch (e) {
-                        $(el).val(val)
-                    }
-                }, 300 + i3 * 200)
-            })
-            cxai_logger('子题 ' + (subIndex + 1) + ' 答题成功', 'green')
-            setTimeout(function () { cxai_processSubQuestions(subIndex + 1, $subQuestions, parentQuestion, getDelay, onComplete) }, delay + 200 * $subTextareas.length)
-        }).catch(function () { nextSub() })
+                var judge = cxai_parseJudgeAnswer(answer);
+                var judgeIndex = judge === null ? -1 : cxai_findJudgeOptionIndex(optionTexts, judge === 'true');
+                if (judgeIndex >= 0) indexes = [judgeIndex];
+            } else indexes = cxai_matchOptionIndexes(optionTexts, answer, subType === 1);
+            if (!indexes.length || indexes.some(function (index) { return index < 0 || index >= $options.length; }) || subType !== 1 && indexes.length !== 1) throw new Error('未匹配到完整答案');
+            await cxai_applyChoiceIndexes($options, indexes, subType === 1);
+            cxai_logger('子题 ' + (subIndex + 1) + ' 选项已核对', 'green');
+            nextSub(true);
+        }).catch(failed);
+        return;
     }
+    if (!$subTextareas.length) return failed(new Error('未找到可写入的文本输入框'));
+    var textPrompt = cxai_buildPrompt({
+        type: subType === 2 ? '填空题' : '简答题',
+        question: fullQuestion,
+        blank_count: subType === 2 ? $subTextareas.length : undefined,
+        answer_format: subType === 2 ? '返回所有空的JSON字符串数组' : $subTextareas.length > 1 ? '按输入区域顺序返回恰好' + $subTextareas.length + '项的JSON字符串数组，完整作答' : '完整回答题目要求'
+    });
+    cxai_getAnswer(subType, textPrompt).then(async function (answer) {
+        var values = subType === 2 || $subTextareas.length > 1 ? answer : [String(answer)];
+        await cxai_writeFillAnswers(values, $subTextareas);
+        cxai_logger('子题 ' + (subIndex + 1) + ' 文本写入已核对', 'green');
+        nextSub(true);
+    }).catch(failed);
 }
 
 
@@ -7679,46 +8874,22 @@ function cxai_missonExam() {
         cxai_processSubQuestions(0, $subQuestions, parentQuestion, function () { return cxaiCfg.time }, function () { cxai_toNextExam() })
         return
     }
+    if (cxai_handleAdvancedQuestion($_examtable, {}, function () { cxai_toNextExam(); })) return;
     let _questionFull = cxai_tidyStr($_examtable.find('h3.mark_name').html().trim())
-    let typeName = _questionFull.match(/[(](.*?),.*?分[)]|$/)[1];
-    let _qType = ({
-        单选题: 0, 单项选择题: 0, 单选: 0,
-        多选题: 1, 多项选择题: 1, 多选: 1,
-        填空题: 2, 填空: 2,
-        判断题: 3, 是非题: 3, 判断: 3,
-        简答题: 4, 简答: 4, 问答题: 4, 名词解释: 4, 论述题: 4, 论述: 4,
-        计算题: 4, 计算: 4, 分录题: 4, 资料题: 4, 作图题: 4, 其他: 4, 其它: 4, 阅读理解: 4, 阅读: 4, 阅读题: 4, 理解题: 4, 完形填空: 4, 完形: 4, 综合题: 4,
-        写作题: 5,
-        翻译题: 6
-    })[typeName]
+    var examTypeInfo = cxai_getExamPreviewType($_examtable);
+    let typeName = examTypeInfo.typeName;
+    let _qType = examTypeInfo.type;
     // 尝试从导航栏获取当前题号
     let _examCurIdx = null
     try {
         let $curLi = $('.mark_table .mark_li_list li.active, .mark_table .mark_li_list li.current')
         if ($curLi.length) _examCurIdx = parseInt($curLi.text().trim(), 10) - 1
     } catch (_) { /* empty */ }
-    cxai_currentQuestionMeta = { index: isFinite(_examCurIdx) ? _examCurIdx : null, total: null, typeName: typeName }
     let _question = cxai_tidyQuestion(_questionFull.replace(/[(].*?分[)]/, '').replace(/^\s*/, ''))
-    cxai_currentQuestionMeta.questionText = _question
+    cxai_trackQuestion({ index: Number.isInteger(_examCurIdx) && _examCurIdx >= 0 ? _examCurIdx : null, total: null, typeName: typeName, questionText: _question }, $_examtable[0]);
     let $_ansdom = $_examtable.find('#submitTest').find('.stem_answer')
     let _answerTmpArr;
     let _a = []
-
-    function handleStandardExamTextarea(standardTextareas, _question) {
-        cxai_logger('检测到标准文本输入区域，尝试回答', 'green');
-        let jdt = cxai_buildPrompt({ type: typeName || '未知题型', question: _question, answer_format: "请根据题目作答" })
-        cxai_getAnswer(4, jdt).then((agrs) => {
-            $.each(standardTextareas, (i, t) => {
-                let _id = $(t).attr('id')
-                setTimeout(() => { UE.getEditor(_id).setContent(agrs) }, 300)
-            })
-            cxai_logger('自动答题成功，准备切换下一题', 'green')
-            cxai_toNextExam()
-        }).catch((_e) => {
-            cxai_logger('搜题失败，跳过此题', 'orange')
-            cxai_toNextExam()
-        });
-    }
 
     // 如果题型不在预设类型中，根据DOM结构自动识别题型
     if (_qType === undefined) {
@@ -7750,423 +8921,121 @@ function cxai_missonExam() {
 
     switch (_qType) {
         case 0: {
-            _answerTmpArr = $_ansdom.find('.clearfix.answerBg .fl.answer_p')
-            // 已作答前置检查：兼容 check_answer 与 check_answer_dx（indexOf('check_answer') 都能命中）
-            let _answeredIdxE0 = -1
-            for (let _ai = 0; _ai < _answerTmpArr.length; _ai++) {
-                let _cls = $(_answerTmpArr[_ai]).parent().find('span').attr('class') || ''
-                if (_cls.indexOf('check_answer') !== -1) { _answeredIdxE0 = _ai; break }
-            }
-            if (_answeredIdxE0 !== -1 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
-            }
-            if (_answeredIdxE0 !== -1 && cxai_isRedoMode()) {
-                cxai_logger('此题已作答，重做模式下重新作答', 'blue')
-
-                $(_answerTmpArr[_answeredIdxE0]).parent().click()
-                        }
-            //遍历选项列表
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
+            cxai_runChoiceQuestion($_ansdom.find('.clearfix.answerBg .fl.answer_p'), {
+                node: $_examtable[0], question: _question, type: 0, stopOnFailure: true, title: $_examtable.find('h3.mark_name').first(),
+                next: function () { cxai_toNextExam(); },
+                retry: function () { cxai_missonExam(); }
             });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '单选题', question: _question, options: mergedAnswers.split('|') })
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push(cxai_tidyStr($(t).html()))
-            })
-            cxai_getAnswer(_qType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $_examtable.find('h3.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-
-                let _i = cxaiMatchByLetter(agrs, _a.length);
-                if (_i === -1) { _i = _a.findIndex(function(item) { return item === agrs; }); }
-                if (_i === -1) { _i = cxai_findBestFuzzyMatch(_a, agrs, undefined, true); }
-                if (_i === -1) { _i = cxaiFindAnswerIndex(_a, agrs); }
-                if (_i === -1) {
-                    cxai_logger('AI未能完美匹配正确答案，请尝试更换更高级模型或手动选择，跳过此题', 'red')
-                    setTimeout(cxai_toNextExam, 5000)
-                } else {
-                    setTimeout(() => {
-                        if (($(_answerTmpArr[_i]).parent().find('span').attr('class') || '').indexOf('check_answer') == -1) {
-                            //好学生模式,ABCD加粗
-                            setTimeout(() => { $(_answerTmpArr[_i]).parent().click() }, 300)
-                                                    cxai_logger('自动答题成功，准备切换下一题', 'green')
-                            cxai_toNextExam()
-                        } else {
-                            cxai_logger('此题已作答，准备切换下一题', 'green')
-                            cxai_toNextExam()
-                        }
-                    }, 300)
-                }
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
-            });
-            break
+            break;
         }
         case 1: {
-            _answerTmpArr = $_ansdom.find('.clearfix.answerBg .fl.answer_p')
-            // 已作答前置检查（多选用 check_answer_dx）
-            let _alreadyAnsweredE1 = $_ansdom.find('.clearfix.answerBg span.check_answer_dx, .clearfix.answerBg span.check_answer').length > 0
-            if (_alreadyAnsweredE1 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
-            }
-            if (_alreadyAnsweredE1 && cxai_isRedoMode()) {
-                cxai_logger('此题已作答，重做模式下重新作答', 'blue')
-
-                $.each(_answerTmpArr, function (_i2, _t2) {
-                    var _cls2 = $(_t2).parent().find('span').attr('class') || ''
-                    if (_cls2.indexOf('check_answer') !== -1) {
-                        $(_t2).parent().click()
-                    }
-                })
-                        }
-            //遍历选项列表
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
+            cxai_runChoiceQuestion($_ansdom.find('.clearfix.answerBg .fl.answer_p'), {
+                node: $_examtable[0], question: _question, type: 1, stopOnFailure: true, title: $_examtable.find('h3.mark_name').first(),
+                next: function () { cxai_toNextExam(); },
+                retry: function () { cxai_missonExam(); }
             });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '多选题', question: _question, options: mergedAnswers.split('|'), answer_format: "用'|'分割多个答案" })
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push(cxai_tidyStr($(t).html()))
-            })
-            cxai_getAnswer(_qType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $_examtable.find('h3.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-
-                {
-                    let _matchedIndices = cxaiMatchMultipleByLetter(agrs, _a.length);
-                    if (_matchedIndices.length === 0) {
-                        $.each(_a, function(i, t) {
-                            if (agrs.indexOf(_a[i]) !== -1) _matchedIndices.push(i);
-                        });
-                    }
-                    if (_matchedIndices.length === 0) {
-                        _matchedIndices = cxaiFindMultipleIndices(_a, agrs);
-                    }
-                    cxaiClickOptions(_answerTmpArr, _matchedIndices,
-                        function(idx) { $(_answerTmpArr[idx]).parent().click(); },
-                        function(idx) { return ($(_answerTmpArr[idx]).parent().find('span').attr('class') || '').indexOf('check_answer_dx') !== -1; }
-                    );
-                                    if (_matchedIndices.length === 0) {
-                        cxai_logger('AI未能匹配任何选项，请手动选择', 'red')
-                    } else {
-                        cxai_logger('自动答题成功，准备切换下一题', 'green')
-                    }
-                    cxai_toNextExam()
-                }
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
-            });
-            break
+            break;
         }
         case 2: {
-            let _textareaList = $_ansdom.find('.Answer .divText .subEditor textarea')
-            // 已作答前置检查：任一 textarea 已有内容即视为已作答
-            let _alreadyAnsweredE2 = false
-            $.each(_textareaList, function (_i2, _t2) {
-                let _eid = $(_t2).attr('id')
-                try {
-                    if (_eid && typeof UE !== 'undefined' && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') {
-                        _alreadyAnsweredE2 = true
-                    }
-                } catch (_e) { /* ignore */ }
-            })
-            if (_alreadyAnsweredE2 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
+            var $examFields = $_ansdom.find('.Answer .divText .subEditor textarea');
+            if (!$examFields.length) $examFields = cxai_findAnswerTextareas($_ansdom);
+            if (!$examFields.length) {
+                cxai_markQuestionFailed('未找到填空题输入区域，请手动核对');
+                setTimeout(cxai_toNextExam, cxaiCfg.time);
+                break;
             }
-            if (_alreadyAnsweredE2 && cxai_isRedoMode()) {
-                cxai_logger('此题已作答，重做模式下重新作答', 'blue')
-                $.each(_textareaList, function (_i2, _t2) {
-                    let _eid = $(_t2).attr('id')
-                    try { if (_eid && UE.getEditor(_eid)) UE.getEditor(_eid).setContent('') } catch (_e) { /* ignore */ }
-                })
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete($examFields)) {
+                cxai_logger('此题所有空均已作答，跳过', 'green');
+                cxai_toNextExam();
+                break;
             }
-            _question = cxai_buildPrompt({ type: '填空题', question: _question, answer_format: "用'|'分割多个答案" });
-            // cxai_logger(_textareaList)
-            cxai_getAnswer(_qType, _question).then((agrs) => {
-                let _answerTmpArr = cxaiSplitFillAnswers(agrs, _textareaList.length)
-                $.each(_textareaList, (i, t) => {
-                    let _id = $(t).attr('id')
-                    setTimeout(() => { UE.getEditor(_id).setContent(_answerTmpArr[i]) }, 300)
-                })
-                cxai_logger('自动答题成功，准备切换下一题', 'green')
-                cxai_toNextExam()
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
+            _question = cxai_buildPrompt({ type: '填空题', question: _question, blank_count: $examFields.length });
+            cxai_getAnswer(_qType, _question).then(async function (answer) {
+                await cxai_writeFillAnswers(answer, $examFields);
+                cxai_logger('填空题写入已核对，准备下一题', 'green');
+                cxai_toNextExam();
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(cxai_missonExam, 5000); return; }
+                if (error && error._cancelled && !error._paused) return;
+                cxai_markQuestionFailed(error && error.message || '填空题未完成，请手动核对', error);
+                if (error && error._writeVerificationFailed) return;
+                setTimeout(cxai_toNextExam, cxaiCfg.time);
             });
-            break
+            break;
         }
         case 3: {
-            _answerTmpArr = $_ansdom.find('.clearfix.answerBg .fl.answer_p')
-            // 已作答前置检查
-            let _answeredIdxE3 = -1
-            for (let _ai = 0; _ai < _answerTmpArr.length; _ai++) {
-                let _cls = $(_answerTmpArr[_ai]).parent().find('span').attr('class') || ''
-                if (_cls.indexOf('check_answer') !== -1) { _answeredIdxE3 = _ai; break }
-            }
-            if (_answeredIdxE3 !== -1 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
-            }
-            if (_answeredIdxE3 !== -1 && cxai_isRedoMode()) {
-                cxai_logger('此题已作答，重做模式下重新作答', 'blue')
-
-                $(_answerTmpArr[_answeredIdxE3]).parent().click()
-                        }
-            _question = cxai_buildPrompt({ type: '判断题', question: _question, answer_format: "只回答正确或错误" });
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push($(t).text().trim())
+            cxai_runChoiceQuestion($_ansdom.find('.clearfix.answerBg .fl.answer_p'), {
+                node: $_examtable[0], question: _question, type: 3, stopOnFailure: true, title: $_examtable.find('h3.mark_name').first(),
+                next: function () { cxai_toNextExam(); },
+                retry: function () { cxai_missonExam(); }
             });
-            cxai_getAnswer(_qType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $_examtable.find('h3.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-
-                let judgeResult = cxai_parseJudgeAnswer(agrs)
-                if (judgeResult === null) {
-                    cxai_logger('答案匹配出错，准备切换下一题', 'red')
-                    cxai_toNextExam()
-                    return
-                }
-                let _i = cxai_findJudgeOptionIndex(_a, judgeResult === 'true')
-                if (_i === -1) {
-                    cxai_logger('未匹配到正确选项，跳过', 'red')
-                    cxai_toNextExam()
-                    return
-                }
-                if (($(_answerTmpArr[_i]).parent().find('span').attr('class') || '').indexOf('check_answer') == -1) {
-                    //好学生模式,ABCD加粗
-                    $(_answerTmpArr[_i]).parent().click()
-                                    cxai_logger('自动答题成功，准备切换下一题', 'green')
-                    cxai_toNextExam()
-                } else {
-                    cxai_logger('此题已作答，准备切换下一题', 'green')
-                    cxai_toNextExam()
-                }
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
-            });
-            break
+            break;
         }
-        case 4: {
-            let _answerEle = cxai_findAnswerTextareas($_ansdom)
-            if (!_answerEle || _answerEle.length === 0) { cxai_toNextExam(); break }
-            // 已作答检测
-            let _isAnsweredE4 = false
-            $.each(_answerEle, function (i, t) {
-                let _eid = $(t).attr('id') || $(t).attr('name')
-                try { if (_eid && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') _isAnsweredE4 = true } catch (e) { /* ignore */ }
-            })
-            if (_isAnsweredE4 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
-            }
-            let jdt = cxai_buildPrompt({ type: typeName || '简答题', question: _question, answer_format: "用50字简要回答" })
-            cxai_getAnswer(_qType, jdt).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $_examtable.find('h3.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                $.each(_answerEle, (i, t) => {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(() => {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200);
-                });
-                setTimeout(cxai_toNextExam, 300 + 200 * _answerEle.length);
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
-            });
-            break
-        }
-        case 5: {
-            let _answerEle = cxai_findAnswerTextareas($_ansdom)
-            if (!_answerEle || _answerEle.length === 0) { cxai_toNextExam(); break }
-            // 已作答检测
-            let _isAnsweredE5 = false
-            $.each(_answerEle, function (i, t) {
-                let _eid = $(t).attr('id') || $(t).attr('name')
-                try { if (_eid && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') _isAnsweredE5 = true } catch (e) { /* ignore */ }
-            });
-            if (_isAnsweredE5 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
-            }
-            let jdt = cxai_buildPrompt({ type: typeName || '写作题', question: _question, answer_format: "用英文根据题目进行写作" })
-            cxai_getAnswer(_qType, jdt).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $_examtable.find('h3.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                $.each(_answerEle, (i, t) => {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(() => {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200);
-                });
-                setTimeout(cxai_toNextExam, 300 + 200 * _answerEle.length);
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
-            });
-            break
-        }
+        case 4:
+        case 5:
         case 6: {
-            let _answerEle = cxai_findAnswerTextareas($_ansdom)
-            if (!_answerEle || _answerEle.length === 0) { cxai_toNextExam(); break }
-            // 已作答检测
-            let _isAnsweredE6 = false
-            $.each(_answerEle, function (i, t) {
-                let _eid = $(t).attr('id') || $(t).attr('name')
-                try { if (_eid && UE.getEditor(_eid) && UE.getEditor(_eid).getContent && UE.getEditor(_eid).getContent() !== '') _isAnsweredE6 = true } catch (e) { /* ignore */ }
+            var examTextFields = cxai_findAnswerTextareas($_ansdom);
+            var examTextFormat = _qType === 5 ? '根据题目要求完成写作，保留完整正文' : _qType === 6 ? '根据题目要求完成翻译，保留完整正文' : '完整回答题目要求，保留必要步骤和换行';
+            cxai_answerTextControls(examTextFields, _qType, { type: typeName || '简答题', question: _question, answer_format: examTextFormat }, $_examtable.find('h3.mark_name').first()).then(function (result) {
+                if (result.manual) return;
+                cxai_logger(result.alreadyAnswered ? '此题所有文本区域均已作答，准备下一题' : '文本答案写入已核对，准备下一题', 'green');
+                cxai_toNextExam();
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(cxai_missonExam, 5000); return; }
+                if (error && error._cancelled && !error._paused) return;
+                cxai_markQuestionFailed(error && error.message || '文本题未完成，请手动核对', error);
             });
-            if (_isAnsweredE6 && !cxai_isRedoMode()) {
-                cxai_logger('此题已作答，准备切换下一题', 'green')
-                cxai_toNextExam()
-                break
-            }
-            let jdt = cxai_buildPrompt({ type: typeName || '翻译题', question: _question, answer_format: "中文英文互译" })
-            cxai_getAnswer(_qType, jdt).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $_examtable.find('h3.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                $.each(_answerEle, (i, t) => {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(() => {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200);
-                });
-                setTimeout(cxai_toNextExam, 300 + 200 * _answerEle.length);
-            }).catch((_e) => {
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(cxai_toNextExam, cxaiCfg.time)
-            });
-            break
+            break;
         }
         default: {
-            if (_qType === undefined) {
-                cxai_logger('无法识别题型：' + typeName + '，跳过此题', 'red')
-                cxai_toNextExam()
-            } else {
-                // 尝试获取文本输入区域
-                // 查找所有可能的文本输入区域
-                let standardTextareas = $_ansdom.find('.Answer .divText .subEditor textarea');
-                let richEditors = $_ansdom.find('.Answer .divText .edui-editor');
-
-                // 首先检查是否有材料题特有的富文本编辑器textarea
-                let editorTextareas = $_ansdom.find('textarea[name^="answerEditor"]');
-
-                if (editorTextareas && editorTextareas.length > 0) {
-                    cxai_logger('检测到材料题富文本编辑器，尝试回答', 'green');
-                    let editorId = $(editorTextareas[0]).attr('id');
-                    if (editorId) {
-                        let jdt = cxai_buildPrompt({ type: '材料题', question: _question, answer_format: "请根据材料详细回答" })
-                        cxai_getAnswer(4, jdt).then((agrs) => {
-                            setTimeout(() => { UE.getEditor(editorId).setContent(agrs) }, 300);
-                            cxai_logger('材料题自动答题成功，准备切换下一题', 'green');
-                            cxai_toNextExam();
-                        }).catch((_e) => {
-                            cxai_logger('搜题失败，跳过此题', 'orange')
-                            setTimeout(cxai_toNextExam, cxaiCfg.time)
-                        });
-                    } else {
-                        cxai_logger('找到材料题编辑器但无法获取ID，尝试其他方法', 'yellow');
-                        handleStandardExamTextarea(standardTextareas, _question);
-                    }
-                }
-                // 处理标准文本区域
-                else if (standardTextareas && standardTextareas.length > 0) {
-                    handleStandardExamTextarea(standardTextareas, _question);
-                }
-                // 处理其他类型的富文本编辑器
-                else if (richEditors && richEditors.length > 0) {
-                    cxai_logger('检测到富文本编辑器，尝试查找编辑器ID', 'green');
-
-                    // 尝试在页面中查找所有可能的编辑器ID
-                    let editorScripts = $('script:contains("UE.getEditor")');
-                    let editorIdMatch = null;
-
-                    if (editorScripts && editorScripts.length > 0) {
-                        // 从脚本中提取编辑器ID
-                        let scriptContent = editorScripts.text();
-                        let matches = scriptContent.match(/UE\.getEditor\(['"](.*?)['"]/);
-                        if (matches && matches.length > 1) {
-                            editorIdMatch = matches[1];
-                            cxai_logger('从脚本中发现编辑器ID: ' + editorIdMatch, 'green');
-                        }
-                    }
-
-                    if (editorIdMatch) {
-                        let jdt = cxai_buildPrompt({ type: '材料题', question: _question, answer_format: "请根据材料详细回答" })
-                        cxai_getAnswer(4, jdt).then((agrs) => {
-                            setTimeout(() => { UE.getEditor(editorIdMatch).setContent(agrs) }, 300);
-                            cxai_logger('使用脚本找到的编辑器ID回答成功，准备切换下一题', 'green');
-                            cxai_toNextExam();
-                        }).catch((_e) => {
-                            cxai_logger('搜题失败，跳过此题', 'orange')
-                            setTimeout(cxai_toNextExam, cxaiCfg.time)
-                        });
-                    } else {
-                        cxai_logger('无法找到有效的编辑器ID，跳过此题', 'red');
-                        cxai_toNextExam();
-                    }
-                }
-                else {
-                    cxai_logger('无法处理此题型：' + typeName + '，跳过此题', 'red');
-                    cxai_toNextExam();
-                }
-
-
+            var fallbackFields = cxai_findAnswerTextareas($_ansdom);
+            if (!fallbackFields.length) {
+                cxai_markQuestionFailed('未找到与此题对应的答题控件，请手动核对');
+                return;
             }
+            cxai_answerTextControls(fallbackFields, 4, { type: typeName || '未知题型', question: _question },
+                $_examtable.find('h3.mark_name').first()).then(function (result) {
+                if (result.manual) return;
+                cxai_toNextExam();
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(cxai_missonExam, 5000); return; }
+                if (error && error._cancelled) return;
+                cxai_markQuestionFailed(error && error.message || '文本题写入未确认，请手动核对', error);
+            });
+            break;
         }
     }
 }
 
 
+var _cxaiExamNavigationTimer = null, _cxaiExamNavigationTarget = null;
 function cxai_toNextExam() {
-    if (localStorage.getItem('cxaiSetting.examTurn') === 'true') {
-        let $_examtable = $('.mark_table').find('.whiteDiv')
-        let $nextbtn = $_examtable.find('.nextDiv a.jb_btn')
-        let delay = 2000;
-        if (localStorage.getItem('cxaiSetting.examTurnTime') === 'true') {
-            delay = 3000 + Math.floor(Math.random() * 4000); // 3-7秒随机
-        }
-        setTimeout(() => {
-            $nextbtn.click()
-        }, delay)
-    } else {
-        cxai_logger('用户设置不自动跳转下一题，请手动点击', 'blue')
+    if (localStorage.getItem('cxaiSetting.examTurn') !== 'true') {
+        cxai_logger('用户设置不自动跳转下一题，请手动点击', 'blue');
+        return;
     }
+    var $nextbtn = $('.mark_table').find('.whiteDiv').find('.nextDiv a.jb_btn');
+    var node = $nextbtn && $nextbtn[0];
+    if (!node || typeof node.click !== 'function') { cxai_logger('未找到下一题入口，请手动核对当前试题', 'orange'); return; }
+    if (_cxaiExamNavigationTimer !== null && _cxaiExamNavigationTarget === node) return;
+    if (_cxaiExamNavigationTimer !== null) clearTimeout(_cxaiExamNavigationTimer);
+    _cxaiExamNavigationTarget = node;
+    var meta = typeof cxai_currentQuestionMeta !== 'undefined' ? cxai_currentQuestionMeta : null;
+    var href = typeof location !== 'undefined' ? String(location.href) : '';
+    var delay = localStorage.getItem('cxaiSetting.examTurnTime') === 'true' ? 3000 + Math.floor(Math.random() * 4000) : 2000;
+    function clearPending() { _cxaiExamNavigationTimer = null; _cxaiExamNavigationTarget = null; }
+    function advanceWhenCurrent() {
+        if (localStorage.getItem('cxaiSetting.examTurn') !== 'true' || node.isConnected === false ||
+            typeof location !== 'undefined' && String(location.href) !== href ||
+            typeof cxai_currentQuestionMeta !== 'undefined' && cxai_currentQuestionMeta !== meta) { clearPending(); return; }
+        if (typeof cxai_isPaused === 'function' && cxai_isPaused()) {
+            _cxaiExamNavigationTimer = setTimeout(advanceWhenCurrent, 250);
+            return;
+        }
+        clearPending();
+        node.click();
+    }
+    _cxaiExamNavigationTimer = setTimeout(advanceWhenCurrent, delay);
 }
 
 
@@ -8182,6 +9051,82 @@ function cxai_missonExamPreview() {
 }
 
 
+function cxai_saveExamPreviewQuestion($timu) {
+    var node = $timu && $timu[0];
+    if (!node || !node.ownerDocument) return Promise.reject(new Error('未找到当前题目，无法确认保存'));
+    if (node._cxaiDraftSavePromise) return node._cxaiDraftSavePromise;
+    var doc = node.ownerDocument;
+    var initialHref = ''; try { initialHref = String(doc.location && doc.location.href || ''); } catch (_) {}
+    var pageWin = doc.defaultView;
+    try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow.document === doc) pageWin = unsafeWindow; } catch (_) {}
+    var mode = doc.getElementById('answerMode');
+    if (mode && String(mode.value) !== '1') return Promise.reject(new Error('当前考试模式不支持逐题保存，请手动保存并核对'));
+    if (!pageWin || typeof pageWin.submitForm !== 'function') return Promise.reject(new Error('未找到当前页面的逐题保存入口，请手动保存并核对'));
+    var qid = String($timu.attr('data') || $timu.find('.questionId, input.questionId').first().val() || '');
+    var target = qid ? doc.getElementById('sigleQuestionDiv_' + qid) : null;
+    target = target || node;
+    var promise = new Promise(function (resolve, reject) {
+        var settled = false, idleTimer = null;
+        var started = Date.now();
+        var timeout = setTimeout(function () { finish(new Error('逐题保存超时，未确认本题已保存')); }, 20000);
+        function finish(error) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            if (idleTimer !== null) clearTimeout(idleTimer);
+            if (error) reject(error); else resolve(true);
+        }
+        function acknowledged(result) {
+            if (settled) return;
+            try {
+                if (node.isConnected === false || target.isConnected === false || pageWin.document && pageWin.document !== doc ||
+                    initialHref && String(doc.location && doc.location.href || '') !== initialHref) return finish(new Error('题目页面已变化，未继续推进旧题'));
+            } catch (_) { return finish(new Error('题目页面已变化，未继续推进旧题')); }
+            if (typeof cxai_isPaused === 'function' && cxai_isPaused()) return finish(new Error('任务已暂停，保存结果待手动核对；未继续推进'));
+            if (typeof result === 'string') {
+                try { result = JSON.parse(result); } catch (_) {
+                    if (/^(?:true|success|ok)$/i.test(result.trim())) result = true;
+                    else return finish(new Error('页面尚未确认本题保存成功'));
+                }
+            }
+            var negative = function (value) { return value === false || value === 0 || value === -1 || typeof value === 'string' && /^(?:false|0|fail|failed|error)$/i.test(value.trim()); };
+            if (result === null || negative(result)) return finish(new Error('页面报告本题保存失败'));
+            if (result && typeof result === 'object') {
+                if (negative(result.success) || negative(result.status)) return finish(new Error('页面报告本题保存失败'));
+                if (result.code !== undefined && ![0, 200, '0', '200', 'SUCCESS'].includes(result.code)) return finish(new Error('页面尚未确认本题保存成功'));
+            }
+            // submitForm 的成功回调可能不带参数；只在该回调发生后确认保存。
+            finish();
+        }
+        function sendWhenIdle() {
+            if (settled) return;
+            if (node.isConnected === false || target.isConnected === false) return finish(new Error('题目页面已变化，未确认本题保存状态'));
+            if (typeof cxai_isPaused === 'function' && cxai_isPaused()) return finish(new Error('任务已暂停，本题仍待保存'));
+            if (pageWin.submitOnce) {
+                if (Date.now() - started >= 6000) return finish(new Error('上一项保存仍在进行，本题未重复提交'));
+                idleTimer = setTimeout(sendWhenIdle, 100);
+                return;
+            }
+            try {
+                var pageJq = typeof pageWin.jQuery === 'function' ? pageWin.jQuery : $;
+                pageWin.submitForm.call(pageWin, true, pageJq(target), acknowledged);
+            } catch (error) {
+                finish(new Error('逐题保存调用失败：' + (error && error.message || '未知错误')));
+            }
+        }
+        sendWhenIdle();
+    });
+    node._cxaiDraftSavePromise = promise;
+    return promise.then(function (value) {
+        if (node._cxaiDraftSavePromise === promise) node._cxaiDraftSavePromise = null;
+        return value;
+    }, function (error) {
+        if (node._cxaiDraftSavePromise === promise) node._cxaiDraftSavePromise = null;
+        throw error;
+    });
+}
+
+
 function cxai_getExamPreviewDelay() {
     let base = (cxaiCfg && cxaiCfg.time) ? cxaiCfg.time : 2500
     return base + Math.floor(Math.random() * 1500)
@@ -8189,47 +9134,39 @@ function cxai_getExamPreviewDelay() {
 
 
 function cxai_getExamPreviewType($timu) {
-    let typeMap = {
-        单选题: 0, 单项选择题: 0, 单选: 0,
-        多选题: 1, 多项选择题: 1, 多选: 1,
-        填空题: 2, 填空: 2,
-        判断题: 3, 是非题: 3, 判断: 3,
-        简答题: 4, 简答: 4, 问答题: 4, 名词解释: 4, 论述题: 4, 论述: 4,
-        计算题: 4, 计算: 4, 分录题: 4, 资料题: 4, 作图题: 4, 其他: 4, 其它: 4, 阅读理解: 4, 阅读: 4, 阅读题: 4, 理解题: 4, 完形填空: 4, 完形: 4, 综合题: 4,
-        写作题: 5,
-        翻译题: 6
+    var node = $timu && $timu[0];
+    var typeName = $timu.attr('typename') || '';
+    var direct = ['qtype', 'data-qtype', 'answertype'].map(function (key) { return $timu.attr(key); });
+    if (node && node.matches && node.matches('.TiMu')) {
+        var chapterType = String($timu.attr('data') || '').trim();
+        if (/^\d+$/.test(chapterType) && Number(chapterType) <= 30) direct.push(chapterType);
     }
-    let typeName = $timu.attr('typename')
-    if (typeName && typeMap[typeName] !== undefined) {
-        return { type: typeMap[typeName], typeName: typeName }
+    var qid = $timu.attr('data') || $timu.find('.questionId, input[name="questionId"]').first().val() || '';
+    if (/^\d+$/.test(String(qid)) && node && node.ownerDocument) {
+        ['type' + qid, 'answertype' + qid].forEach(function (name) {
+            Array.from(node.ownerDocument.getElementsByName(name)).forEach(function (field) { direct.push(field.value); });
+        });
     }
-    let prefixText = $timu.find('.colorShallow').text() || $timu.find('.mark_name').text() || ''
-    let m = prefixText.match(/(单选题|多选题|填空题|判断题|简答题|论述题|写作题|翻译题)/)
-    if (m && typeMap[m[1]] !== undefined) {
-        return { type: typeMap[m[1]], typeName: m[1] }
+    for (var i = 0; i < direct.length; i++) {
+        var value = String(direct[i] == null ? '' : direct[i]).trim();
+        if (/^\d+$/.test(value) && Number(value) <= 6) return { type: Number(value), typeName: typeName || ('类型' + value) };
     }
-    let qid = $timu.attr('data') || $timu.find('.questionId').val() || $timu.find('input.questionId').val()
-    if (qid) {
-        let typeVal = $('[name="type' + qid + '"]').val()
-        if (typeVal !== undefined && typeVal !== null && typeVal !== '') {
-            let n = parseInt(typeVal, 10)
-            if (!isNaN(n) && n >= 0 && n <= 6) {
-                return { type: n, typeName: typeName || ('类型' + n) }
-            }
-        }
+    var parsed = cxai_readQuestionTypeLabel(typeName);
+    if (parsed && parsed.type <= 6) return parsed;
+    var labels = $timu.find('.colorShallow, .mark_name, .Py-m1-title, .Zy_TItle').toArray();
+    for (var j = 0; j < labels.length; j++) {
+        parsed = cxai_readQuestionTypeLabel(labels[j].textContent);
+        if (parsed && parsed.type <= 6) return parsed;
     }
-    let $opts = $timu.find('.answerBg .answer_p')
-    if ($opts && $opts.length > 0) {
-        let hasCheckbox = $timu.find('.answerBg input[type="checkbox"]').length > 0
-        return { type: hasCheckbox ? 1 : 0, typeName: typeName || (hasCheckbox ? '多选题' : '单选题') }
+    var $opts = $timu.find('.answerBg .answer_p, .stem_answer .answer_p');
+    if ($opts.length) {
+        var hasCheckbox = $timu.find('.answerBg input[type="checkbox"], .stem_answer input[type="checkbox"]').length > 0;
+        return { type: hasCheckbox ? 1 : 0, typeName: typeName || (hasCheckbox ? '多选题' : '单选题') };
     }
-    let $textareas = $timu.find('textarea[name^="answerEditor"], .subEditor textarea')
-    if ($textareas && $textareas.length > 0) {
-        return { type: 4, typeName: typeName || '简答题' }
-    }
-    return { type: undefined, typeName: typeName || '未知' }
+    var $textareas = $timu.find('textarea[name^="answerEditor"], .subEditor textarea');
+    if ($textareas.length) return { type: 4, typeName: typeName || '简答题' };
+    return { type: undefined, typeName: typeName || '未知' };
 }
-
 
 function cxai_doExamPreview(index, TiMuList) {
     if (cxai_isPaused()) {
@@ -8247,7 +9184,12 @@ function cxai_doExamPreview(index, TiMuList) {
     if ($subQuestions && $subQuestions.length > 0) {
         let parentQuestion = cxai_tidyQuestion($timu.find('.mark_name').html() || '')
         cxai_logger('检测到复合大题（含 ' + $subQuestions.length + ' 个子题），开始处理子题', 'blue')
-        cxai_processSubQuestions(0, $subQuestions, parentQuestion, function () { return cxai_getExamPreviewDelay() }, function () { cxai_doExamPreview(index + 1, TiMuList) })
+        cxai_processSubQuestions(0, $subQuestions, parentQuestion, function () { return cxai_getExamPreviewDelay() }, function (allAnswered) {
+            if (!allAnswered) { cxai_logger('大题仍有未完成子题，已停在当前题，请手动核对', 'red'); return; }
+            Promise.resolve().then(function () { return cxai_saveExamPreviewQuestion($timu); }).then(function () {
+                cxai_doExamPreview(index + 1, TiMuList);
+            }).catch(function (error) { cxai_markQuestionFailed(error && error.message || '大题保存未确认，已停止自动翻题'); });
+        })
         return
     }
     let typeInfo = cxai_getExamPreviewType($timu)
@@ -8260,359 +9202,143 @@ function cxai_doExamPreview(index, TiMuList) {
     let alreadyAnswered = 0
     let prefix = '第' + (index + 1) + '题: '
 
-    function nextSoon() {
-        setTimeout(function () { cxai_doExamPreview(index + 1, TiMuList) }, cxai_getExamPreviewDelay())
+    var previewAdvancePending = false;
+    var previewNode = $timu && $timu[0], previewHref = typeof location !== 'undefined' ? String(location.href) : '';
+    var previewContextMeta;
+    function previewContextCurrent() {
+        return !(previewNode && previewNode.isConnected === false ||
+            typeof location !== 'undefined' && String(location.href) !== previewHref ||
+            previewContextMeta !== undefined && typeof cxai_currentQuestionMeta !== 'undefined' && cxai_currentQuestionMeta !== previewContextMeta);
+    }
+    function advancePreviewWhenCurrent() {
+        if (!previewContextCurrent()) { cxai_logger(prefix + '题目页面已变化，未继续推进旧题', 'orange'); return; }
+        if (cxai_isPaused()) { setTimeout(advancePreviewWhenCurrent, 300); return; }
+        cxai_doExamPreview(index + 1, TiMuList);
+    }
+    function nextSoon(answered) {
+        if (previewAdvancePending) return;
+        previewAdvancePending = true;
+        if (typeof cxai_currentQuestionMeta !== 'undefined') previewContextMeta = cxai_currentQuestionMeta;
+        if (answered === false) {
+            if (typeof cxai_markQuestionFailed === 'function') cxai_markQuestionFailed();
+            cxai_logger(prefix + '本题未完成，已停留当前题，请核对后继续', 'orange');
+            return;
+        }
+        // 旧编辑器写入仍通过定时器进行，保存必须晚于最后一个输入区写入。
+        var writeDelay = 500 + $timu.find('textarea').length * 200;
+        function saveWhenResumed() {
+            if (!previewContextCurrent()) { cxai_logger(prefix + '题目页面已变化，未保存或推进旧题', 'orange'); return; }
+            if (cxai_isPaused()) { setTimeout(saveWhenResumed, 500); return; }
+            cxai_saveExamPreviewQuestion($timu).then(function () {
+                if (!previewContextCurrent()) { cxai_logger(prefix + '题目页面已变化，未继续推进旧题', 'orange'); return; }
+                if (typeof cxai_answerStage === 'function') cxai_answerStage('saved', '页面已确认草稿保存', previewContextMeta);
+                cxai_logger(prefix + '本题草稿保存已确认', 'green');
+                setTimeout(advancePreviewWhenCurrent, 30);
+            }).catch(function (error) {
+                if (typeof cxai_markQuestionFailed === 'function') cxai_markQuestionFailed();
+                cxai_logger(prefix + (error && error.message || '本题保存未确认') + '；已停留当前题，请手动核对保存状态', 'red');
+            });
+        }
+        setTimeout(saveWhenResumed, Math.max(cxai_getExamPreviewDelay(), writeDelay));
     }
     function nextFast() {
-        setTimeout(function () { cxai_doExamPreview(index + 1, TiMuList) }, 30)
+        if (typeof cxai_currentQuestionMeta !== 'undefined') previewContextMeta = cxai_currentQuestionMeta;
+        if (typeof cxai_answerStage === 'function') cxai_answerStage('skipped', '保留已有作答', previewContextMeta);
+        setTimeout(advancePreviewWhenCurrent, 30);
     }
 
-    cxai_currentQuestionMeta = { index: index, total: TiMuList.length, typeName: typeName, questionText: _question }
+    if (cxai_handleAdvancedQuestion($timu, { index: index, total: TiMuList.length, typeName: typeName, question: _question }, function (ok) { nextSoon(ok !== false); })) return;
+
+    cxai_trackQuestion({ index: index, total: TiMuList.length, typeName: typeName, questionText: _question }, $timu[0]);
 
     if (_type === undefined) {
         cxai_logger(prefix + '无法识别题型(' + typeName + ')，跳过此题', 'red')
-        return nextSoon()
+        return nextSoon(false)
     }
 
     switch (_type) {
-        case 0: {
-            _answerTmpArr = $timu.find('.answerBg .answer_p')
-            if (!_answerTmpArr || _answerTmpArr.length === 0) {
-                cxai_logger(prefix + '未找到选项，跳过', 'red')
-                return nextSoon()
+        case 0:
+        case 1:
+        case 3: {
+            var $previewOptions = $timu.find('.answerBg .answer_p');
+            if (!$previewOptions.length) $previewOptions = $timu.find('.stem_answer .answer_p');
+            if (!$previewOptions.length) { cxai_markQuestionFailed(prefix + '未找到选项，请手动核对'); return nextSoon(false); }
+            if (!cxai_isRedoMode() && $previewOptions.toArray().some(cxai_subOptionSelected)) {
+                cxai_logger(prefix + '已作答，跳过', 'green');
+                return nextFast();
             }
-            let mergedAnswers = []
-            _answerTmpArr.each(function () {
-                mergedAnswers.push($(this).text().replace(/^[A-Z]\s*/, '').trim())
-            })
-            let prompt = cxai_buildPrompt({ type: '单选题', question: _question, options: mergedAnswers })
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                let cls = $(_answerTmpArr[i]).parent().find('span').attr('class') || ''
-                if (cls.indexOf('check_answer') !== -1) {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(prefix + '已作答，跳过', 'green')
-                        alreadyAnswered = 1
-                    } else {
-                        cxai_logger(prefix + '已作答，重做模式下重新作答', 'blue')
-
-                        $(_answerTmpArr[i]).parent().click()
-                                        }
-                    break
-                }
-            }
-            if (alreadyAnswered) return nextFast()
-            $.each(_answerTmpArr, function (i, t) { _a.push(cxai_tidyStr($(t).html())) })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $timu.find('.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                let _i = cxaiMatchByLetter(agrs, _a.length);
-                if (_i === -1) { _i = _a.findIndex(function(item) { return item === agrs; }); }
-                if (_i === -1) { _i = cxai_findBestFuzzyMatch(_a, agrs, undefined, true); }
-                if (_i === -1) { _i = cxaiFindAnswerIndex(_a, agrs); }
-                if (_i === -1) {
-                    cxai_logger(prefix + 'AI无法完美匹配正确答案，请手动选择', 'red')
-                    return nextSoon()
-                }
-                setTimeout(function () {
-                    let cls = $(_answerTmpArr[_i]).parent().find('span').attr('class') || ''
-                    if (cls.indexOf('check_answer') === -1) {
-                        $(_answerTmpArr[_i]).parent().click()
-                                        }
-                    cxai_logger(prefix + '自动答题成功', 'green')
-                    nextSoon()
-                }, 300)
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
+            var previewTexts = $previewOptions.map(function () { return cxai_tidyStr($(this).html()) || $(this).text().replace(/^[A-Z]\s*(?:[.、．:：)]\s*|\s+)/, '').trim(); }).get();
+            var choicePrompt = cxai_buildPrompt({
+                type: _type === 0 ? '单选题' : _type === 1 ? '多选题' : '判断题',
+                question: _question, options: previewTexts,
+                answer_format: _type === 1 ? '只回答正确选项的大写字母，用|分隔' : _type === 3 ? '只回答正确或错误' : '只回答一个选项字母或选项全文'
             });
-            return
-        }
-        case 1: {
-            _answerTmpArr = $timu.find('.answerBg .answer_p')
-            if (!_answerTmpArr || _answerTmpArr.length === 0) {
-                cxai_logger(prefix + '未找到选项，跳过', 'red')
-                return nextSoon()
-            }
-            let mergedAnswers = []
-            _answerTmpArr.each(function () {
-                mergedAnswers.push($(this).text().replace(/^[A-Z]\s*/, '').trim())
-            })
-            let prompt = cxai_buildPrompt({ type: '多选题', question: _question, options: mergedAnswers, answer_format: "用'|'分割多个答案" })
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                let cls = $(_answerTmpArr[i]).parent().find('span').attr('class') || ''
-                if (cls.indexOf('check_answer') !== -1) {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(prefix + '已作答，跳过', 'green')
-                        alreadyAnswered = 1
-                        break
-                    } else {
-                        cxai_logger(prefix + '已作答，重做模式下取消旧答案', 'blue')
-
-                        $(_answerTmpArr[i]).parent().click()
-                                        }
-                }
-            }
-            if (alreadyAnswered) return nextFast()
-            $.each(_answerTmpArr, function (i, t) { _a.push(cxai_tidyStr($(t).html())) })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
+            cxai_getAnswer(_type, choicePrompt).then(async function (answer) {
+                var indexes;
+                if (_type === 3) {
+                    var judge = cxai_parseJudgeAnswer(answer);
+                    var judgeIndex = judge === null ? -1 : cxai_findJudgeOptionIndex(previewTexts, judge === 'true');
+                    indexes = judgeIndex < 0 ? [] : [judgeIndex];
+                } else indexes = _type === 1 ? cxaiFindMultipleIndices(previewTexts, answer) : [cxaiFindAnswerIndex(previewTexts, answer)];
+                await cxai_applyChoiceIndexes($previewOptions, indexes, _type === 1);
                 if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $timu.find('.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
+                    $timu.find('.mark_name').append($('<p></p>').css('color', 'green').text('📖 ' + cxaiGetDisplayAnswer(answer, previewTexts)));
                 }
-                let _matchedIndices = cxaiMatchMultipleByLetter(agrs, _a.length);
-                if (_matchedIndices.length === 0) {
-                    $.each(_a, function(i, t) {
-                        if (agrs.indexOf(_a[i]) !== -1) _matchedIndices.push(i);
-                    });
-                }
-                if (_matchedIndices.length === 0) {
-                    _matchedIndices = cxaiFindMultipleIndices(_a, agrs);
-                }
-                cxaiClickOptions(_answerTmpArr, _matchedIndices,
-                    function(idx) { $(_answerTmpArr[idx]).parent().click(); },
-                    function(idx) { return ($(_answerTmpArr[idx]).parent().find('span').attr('class') || '').indexOf('check_answer_dx') !== -1; }
-                );
-                            if (_matchedIndices.length === 0) {
-                    cxai_logger(prefix + 'AI未能匹配任何选项，请手动选择', 'red')
-                } else {
-                    cxai_logger(prefix + '自动答题成功', 'green')
-                }
-                nextSoon()
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
+                cxai_logger(prefix + '选项写入已核对', 'green');
+                nextSoon();
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_doExamPreview(index, TiMuList); }, 5000); return; }
+                cxai_markQuestionFailed(error && error.message || prefix + '选项未完成，请手动核对');
+                nextSoon(false);
             });
-            return
+            return;
         }
         case 2: {
-            _textareaList = $timu.find('textarea[name^="answerEditor"]')
-            if (!_textareaList || _textareaList.length === 0) {
-                _textareaList = $timu.find('.subEditor textarea')
+            var $previewBlanks = $timu.find('textarea[name^="answerEditor"]');
+            if (!$previewBlanks.length) $previewBlanks = $timu.find('.subEditor textarea');
+            if (!$previewBlanks.length) { cxai_markQuestionFailed(prefix + '未找到填空文本框，请手动核对'); return nextSoon(false); }
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete($previewBlanks)) {
+                cxai_logger(prefix + '所有空均已作答，跳过', 'green');
+                return nextFast();
             }
-            if (!_textareaList || _textareaList.length === 0) {
-                cxai_logger(prefix + '未找到填空文本框，跳过', 'red')
-                return nextSoon()
-            }
-            let isAnswered = false
-            $.each(_textareaList, function (i, t) {
-                let _id = $(t).attr('id') || $(t).attr('name')
-                try {
-                    if (_id && UE.getEditor(_id) && UE.getEditor(_id).getContent && UE.getEditor(_id).getContent() !== '') {
-                        isAnswered = true
-                    }
-                } catch (e) { /* ignore */ }
-            })
-            if (isAnswered && !cxai_isRedoMode()) {
-                cxai_logger(prefix + '已作答，跳过', 'green')
-                return nextFast()
-            }
-            let prompt = cxai_buildPrompt({ type: '填空题', question: _question, answer_format: "用'|'分割多个答案" })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
-                let parts = cxaiSplitFillAnswers(agrs, _textareaList.length)
-                $.each(_textareaList, function (i, t) {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    let val = parts[i] !== undefined ? parts[i] : (parts[parts.length - 1] || '')
-                    setTimeout(function () {
-                        try { UE.getEditor(_id).setContent(val) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200)
-                })
-                cxai_logger(prefix + '自动答题成功', 'green')
-                nextSoon()
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
+            var fillPrompt = cxai_buildPrompt({ type: '填空题', question: _question, blank_count: $previewBlanks.length });
+            cxai_getAnswer(_type, fillPrompt).then(async function (answer) {
+                await cxai_writeFillAnswers(answer, $previewBlanks);
+                cxai_logger(prefix + '填空写入已核对', 'green');
+                nextSoon();
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_doExamPreview(index, TiMuList); }, 5000); return; }
+                cxai_markQuestionFailed(error && error.message || prefix + '填空未完成，请手动核对');
+                nextSoon(false);
             });
-            return
-        }
-        case 3: {
-            _answerTmpArr = $timu.find('.answerBg .answer_p')
-            if (!_answerTmpArr || _answerTmpArr.length === 0) {
-                cxai_logger(prefix + '未找到判断选项，跳过', 'red')
-                return nextSoon()
-            }
-            $.each(_answerTmpArr, function (i, t) { _a.push($(t).text().trim()) })
-            for (let i = 0; i < _answerTmpArr.length; i++) {
-                let cls = $(_answerTmpArr[i]).parent().find('span').attr('class') || ''
-                if (cls.indexOf('check_answer') !== -1) {
-                    if (!cxai_isRedoMode()) {
-                        cxai_logger(prefix + '已作答，跳过', 'green')
-                        alreadyAnswered = 1
-                    } else {
-                        cxai_logger(prefix + '已作答，重做模式下重新作答', 'blue')
-
-                        $(_answerTmpArr[i]).parent().click()
-                                        }
-                    break
-                }
-            }
-            if (alreadyAnswered) return nextFast()
-            let prompt = cxai_buildPrompt({ type: '判断题', question: _question, answer_format: "只回答正确或错误" })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $timu.find('.mark_name')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                let judgeResult = cxai_parseJudgeAnswer(agrs)
-                let _i = judgeResult !== null ? cxai_findJudgeOptionIndex(_a, judgeResult === 'true') : -1
-                if (_i === -1) {
-                    cxai_logger(prefix + '答案匹配出错，跳过', 'red')
-                    return nextSoon()
-                }
-                setTimeout(function () {
-                    let cls = $(_answerTmpArr[_i]).parent().find('span').attr('class') || ''
-                    if (cls.indexOf('check_answer') === -1) {
-                        $(_answerTmpArr[_i]).parent().click()
-                                        }
-                    cxai_logger(prefix + '自动答题成功', 'green')
-                    nextSoon()
-                }, 300)
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
-            });
-            return
-        }
-        case 4: {
-            let _answerEle = cxai_findAnswerTextareas($timu)
-            if (!_answerEle || _answerEle.length === 0) {
-                cxai_logger(prefix + '未找到答题文本框，跳过', 'red')
-                return nextSoon()
-            }
-            let isAnswered = false
-            $.each(_answerEle, function (i, t) {
-                let _id = $(t).attr('id') || $(t).attr('name')
-                try {
-                    if (_id && UE.getEditor(_id) && UE.getEditor(_id).getContent && UE.getEditor(_id).getContent() !== '') {
-                        isAnswered = true
-                    }
-                } catch (e) { /* ignore */ }
-            })
-            if (isAnswered && !cxai_isRedoMode()) {
-                cxai_logger(prefix + '已作答，跳过', 'green')
-                return nextFast()
-            }
-            let prompt = cxai_buildPrompt({ type: typeName || '简答题', question: _question, answer_format: "用50字简要回答" })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
-                $.each(_answerEle, function (i, t) {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(function () {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200)
-                })
-                cxai_logger(prefix + '自动答题成功', 'green')
-                nextSoon()
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
-            });
-            return
-        }
-        case 5: {
-            let _answerEle = cxai_findAnswerTextareas($timu)
-            if (!_answerEle || _answerEle.length === 0) {
-                cxai_logger(prefix + '未找到答题文本框，跳过', 'red')
-                return nextSoon()
-            }
-            // 已作答检测
-            let isAnswered5 = false
-            $.each(_answerEle, function (i, t) {
-                let _id = $(t).attr('id') || $(t).attr('name')
-                try {
-                    if (_id && UE.getEditor(_id) && UE.getEditor(_id).getContent && UE.getEditor(_id).getContent() !== '') {
-                        isAnswered5 = true
-                    }
-                } catch (e) { /* ignore */ }
-            });
-            if (isAnswered5 && !cxai_isRedoMode()) {
-                cxai_logger(prefix + '已作答，跳过', 'green')
-                return nextFast()
-            }
-            let prompt = cxai_buildPrompt({ type: typeName || '写作题', question: _question, answer_format: "用英文根据题目进行写作" })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
-                $.each(_answerEle, function (i, t) {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(function () {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200)
-                })
-                cxai_logger(prefix + '自动答题成功', 'green')
-                nextSoon()
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
-            });
-            return
-        }
-        case 6: {
-            let _answerEle = cxai_findAnswerTextareas($timu)
-            if (!_answerEle || _answerEle.length === 0) {
-                cxai_logger(prefix + '未找到答题文本框，跳过', 'red')
-                return nextSoon()
-            }
-            // 已作答检测
-            let isAnswered6 = false
-            $.each(_answerEle, function (i, t) {
-                let _id = $(t).attr('id') || $(t).attr('name')
-                try {
-                    if (_id && UE.getEditor(_id) && UE.getEditor(_id).getContent && UE.getEditor(_id).getContent() !== '') {
-                        isAnswered6 = true
-                    }
-                } catch (e) { /* ignore */ }
-            })
-            if (isAnswered6 && !cxai_isRedoMode()) {
-                cxai_logger(prefix + '已作答，跳过', 'green')
-                return nextFast()
-            }
-            let prompt = cxai_buildPrompt({ type: typeName || '翻译题', question: _question, answer_format: "中文英文互译" })
-            cxai_getAnswer(_type, prompt).then(function (agrs) {
-                agrs = String(agrs)
-                $.each(_answerEle, function (i, t) {
-                    let _id = $(t).attr('id') || $(t).attr('name')
-                    setTimeout(function () {
-                        try { UE.getEditor(_id).setContent(agrs) } catch (e) { /* ignore */ }
-                    }, 300 + i * 200)
-                })
-                cxai_logger(prefix + '自动答题成功', 'green')
-                nextSoon()
             return;
-            }).catch(function (err) {
-                if (err && err._paused) {
-                    setTimeout(function () { cxai_doExamPreview(index, TiMuList) }, 5000);
-                    return;
-                }
-                nextSoon()
+        }
+        case 4:
+        case 5:
+        case 6: {
+            var $previewText = cxai_findAnswerTextareas($timu);
+            if (!$previewText.length) { cxai_markQuestionFailed(prefix + '未找到答题文本框，请手动核对'); return nextSoon(false); }
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete($previewText)) {
+                cxai_logger(prefix + '所有答题区域均已作答，跳过', 'green');
+                return nextFast();
+            }
+            var textFormat = _type === 5 ? '根据题目要求完整写作，保留段落' : _type === 6 ? '按题目要求完整翻译，保留段落' : '完整回答题目要求，保留必要的步骤';
+            if ($previewText.length > 1) textFormat += '；按输入区域顺序返回恰好' + $previewText.length + '项的JSON字符串数组';
+            var textPrompt = cxai_buildPrompt({ type: typeName || '简答题', question: _question, answer_format: textFormat });
+            cxai_getAnswer(_type, textPrompt).then(async function (answer) {
+                await cxai_writeFillAnswers($previewText.length === 1 ? [String(answer)] : answer, $previewText);
+                cxai_logger(prefix + '文本答案写入已核对', 'green');
+                nextSoon();
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_doExamPreview(index, TiMuList); }, 5000); return; }
+                cxai_markQuestionFailed(error && error.message || prefix + '文本答案未完成，请手动核对');
+                nextSoon(false);
             });
-            return
+            return;
         }
         default: {
-            cxai_logger(prefix + '无法处理此题型: ' + typeName + '，跳过', 'red')
-            nextSoon()
+            cxai_markQuestionFailed(prefix + '无法处理此题型：' + typeName + '，请手动核对');
+            nextSoon(false);
         }
     }
 }
@@ -8809,41 +9535,19 @@ function cxai_dxsSaveCookie(xhr) {
         if (cookies.length > 0) {
             var cookieStr = cookies.join('; ');
             var cookieDomains = JSON.stringify(['.daxuesoutijiang.com', 'www.daxuesoutijiang.com', 'passport.daxuesoutijiang.com']);
-            // 优先写入 top.localStorage，确保 iframe 内也能读到同一份 Cookie
-            try {
-                if (top && top.localStorage) {
-                    top.localStorage.setItem('cxaiSetting.dxsCookie', cookieStr);
-                    top.localStorage.setItem('cxaiSetting.dxsCookieDomains', cookieDomains);
-                }
-            } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
-            // 兜底：当前窗口 localStorage
-            try {
-                localStorage.setItem('cxaiSetting.dxsCookie', cookieStr);
-                localStorage.setItem('cxaiSetting.dxsCookieDomains', cookieDomains);
-            } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
+            localStorage.setItem('cxaiSetting.dxsCookie', cookieStr);
+            localStorage.setItem('cxaiSetting.dxsCookieDomains', cookieDomains);
             cxai_logger('大学搜题酱 Cookie 已保存（' + cookies.length + ' 个）', 'gray');
         }
     }
 }
 
 function cxai_dxsGetCookie() {
-    // 优先读取 top.localStorage，确保 iframe 内也能读到同一份 Cookie
-    try {
-        if (top && top.localStorage && top.localStorage.getItem('cxaiSetting.dxsCookie')) {
-            return top.localStorage.getItem('cxaiSetting.dxsCookie') || '';
-        }
-    } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
     return localStorage.getItem('cxaiSetting.dxsCookie') || '';
 }
 
 function cxai_dxsIsLoggedIn() {
-    // 优先检查 top.localStorage，确保 iframe 内也能读到同一份 Cookie
-    try {
-        if (top && top.localStorage && top.localStorage.getItem('cxaiSetting.dxsCookie')) {
-            return true;
-        }
-    } catch (_) { console.warn("[AI智脑Pro] 异常:", _.message); }
-    return !!localStorage.getItem('cxaiSetting.dxsCookie');
+    return Boolean(cxai_dxsGetCookie());
 }
 
 function cxai_dxsLogout() {
@@ -8919,25 +9623,33 @@ function _dxsSetLoggedInUI() {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function cxai_buildPrompt(opts) {
-    opts = opts || {}
-    let q = opts.question != null ? String(opts.question) : ''
-    let payloadObj = {}
-    let type = opts.type || ''
-    payloadObj.question = q
+    opts = opts || {};
+    var q = opts.question != null ? String(opts.question) : '';
+    var payloadObj = {};
+    var type = opts.type == null ? '' : String(opts.type);
+    if (type) payloadObj.type = type;
+    var format = opts.answer_format == null ? '' : String(opts.answer_format);
+    if (/填空/.test(type)) {
+        format = '按所有空的原顺序返回 JSON 字符串数组；一个空也返回单元素数组。不要解释、不要复制答案凑数，每项保留原有标点。';
+    }
+    if (format) payloadObj.answer_format = format;
+    if (Number.isInteger(opts.blank_count) && opts.blank_count > 0) {
+        payloadObj.blank_count = opts.blank_count;
+        payloadObj.answer_format = (payloadObj.answer_format || '') + ' 必须恰好返回 ' + opts.blank_count + ' 项。';
+    }
+    if (opts.preserveWhitespace === true) payloadObj.preserve_whitespace = true;
+    payloadObj.question = q;
     if (Array.isArray(opts.options) && opts.options.length > 0) {
-        payloadObj.options = opts.options.map(function (s) { return String(s == null ? '' : s).trim() })
+        payloadObj.options = opts.options.map(function (s) { return String(s == null ? '' : s).trim(); });
     }
-    let payload = JSON.stringify(payloadObj, null, 2)
-    let display = q
-    if (payloadObj.options && payloadObj.options.length) {
-        display += '\n' + payloadObj.options.join(' | ')
-    }
-    return { payload: payload, display: display }
+    var display = q;
+    if (payloadObj.options && payloadObj.options.length) display += '\n' + payloadObj.options.join(' | ');
+    return { payload: JSON.stringify(payloadObj, null, 2), display: display, preserveWhitespace: opts.preserveWhitespace === true };
 }
 
 
 
-function cxaiQueryThirdPartyApi(questionText, options, type) {
+function cxaiQueryThirdPartyApi(questionText, options, type, scope) {
     console.log('[AI智脑Pro] cxaiQueryThirdPartyApi 被调用，题目:', questionText.slice(0, 50));
     return new Promise(function (resolve) {
         // 题库各自独立开关，实时读取 localStorage
@@ -8951,23 +9663,56 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
             return resolve(null);
         }
 
-        var postData = JSON.stringify({ question: questionText, options: options, type: type, location: location.href });
-
         // icodef.com 兜底题库（格式化类型码）
         var _icodefTypeMap = { 0: '0', 1: '1', 2: '2', 3: '3' };
-
-        // ★ 全局超时保护：所有题库请求总超时时间（ms），防止卡死
-        var BANK_TOTAL_TIMEOUT = 45000; // 45 秒
-        var _bankTimer = setTimeout(function () {
-            console.warn('[AI智脑Pro] 题库全局超时(' + BANK_TOTAL_TIMEOUT / 1000 + 's)，所有接口均未返回，跳过题库');
-            resolve(null);
-        }, BANK_TOTAL_TIMEOUT);
-
-        function _clearBankTimer() {
-            if (_bankTimer) { clearTimeout(_bankTimer); _bankTimer = null; }
+        var pending = new Set(), open = true, bankTimer = null, n1Delay = null;
+        var bankHandle = { abort: function () { finish(null); } };
+        function active() { return open && (!scope || scope.active()); }
+        function finish(value) {
+            if (!open) return;
+            open = false;
+            clearTimeout(bankTimer);
+            clearTimeout(n1Delay);
+            if (scope) scope.release(bankHandle);
+            pending.forEach(function (cancel) { cancel(); });
+            pending.clear();
+            resolve(value);
         }
+        function dispatch(options, onCancel) {
+            if (!active()) { if (onCancel) onCancel(); return; }
+            var handle, finished = false, wrapped = Object.assign({}, options);
+            function close() {
+                if (finished) return false;
+                finished = true;
+                pending.delete(cancel);
+                return true;
+            }
+            function cancel() {
+                if (!close()) return;
+                if (handle && typeof handle.abort === 'function') { try { handle.abort(); } catch (_) {} }
+                if (onCancel) onCancel();
+            }
+            ['onload', 'onerror', 'ontimeout', 'onabort'].forEach(function (event) {
+                wrapped[event] = function (result) {
+                    if (!close()) return;
+                    if (!active()) { if (onCancel) onCancel(); return; }
+                    var callback = options[event] || (event === 'onabort' && options.onerror);
+                    if (callback) callback(result);
+                };
+            });
+            pending.add(cancel);
+            try { handle = GM_xmlhttpRequest(wrapped); }
+            catch (error) { wrapped.onerror(error); }
+        }
+        if (scope) scope.track(bankHandle);
+        if (!active()) { finish(null); return; }
+        bankTimer = setTimeout(function () {
+            console.warn('[AI智脑Pro] 题库达到总时限，取消未完成查询');
+            finish(null);
+        }, 45000);
 
         function _requestIcodefDirect(callback) {
+            if (!active()) return;
             if (!icodefOn) {
                 return callback(null);
             }
@@ -8976,7 +9721,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                 return callback(null);
             }
             var icodefParam = 'question=' + encodeURIComponent(questionText) + '&type=' + icodefType;
-            GM_xmlhttpRequest({
+            dispatch({
                 method: 'POST',
                 url: 'https://cx.icodef.com/wyn-nb?v=4',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -8997,22 +9742,21 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                         }
                         if (answers && answers.length > 0) {
                             console.log('[题库命中] icodef.com 命中答案:', JSON.stringify(answers).slice(0, 200));
-                            _clearBankTimer();
                             answers.__source = 'icodef';
                             return callback(answers);
                         }
                     } catch (e) { /* 解析失败静默 */ }
-                    _clearBankTimer();
                     callback(null);
                 },
-                onerror: function () { _clearBankTimer(); callback(null); },
-                ontimeout: function () { _clearBankTimer(); callback(null); }
+                onerror: function () { callback(null); },
+                ontimeout: function () { callback(null); }
             });
         }
 
         // 串行执行题库：icodef → N1 → 大学搜题酱，避免并发混乱
         // 1. icodef（免费兜底）
         function _tryIcodef() {
+            if (!active()) return;
             if (!icodefOn) { console.log('[AI智脑Pro] icodef 关闭，跳过'); _tryN1(); return; }
             console.log('[AI智脑Pro] 开始请求 icodef 题库');
             _requestIcodefDirect(function(icodefAnswers) {
@@ -9023,7 +9767,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                     if (_bankProcessed !== null && _bankProcessed !== undefined) {
                         console.log('[AI智脑Pro] icodef 答案匹配成功，processed:', _bankProcessed);
                         // 把已验证的匹配结果直接带出去，外层不再重复跑一遍匹配
-                        return resolve({ __bankProcessed: true, result: _bankProcessed, source: 'icodef' });
+                        return finish({ __bankProcessed: true, result: _bankProcessed, source: 'icodef' });
                     }
                     console.log('[AI智脑Pro题库降级] icodef 命中但匹配失败，降级到 N1');
                 } else {
@@ -9035,17 +9779,21 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
 
         // 2. N1（需要 API Key，高质量）
         function _tryN1() {
+            if (!active()) return;
             if (!n1On) { console.log('[AI智脑Pro] N1搜题关闭，跳过'); _tryDxs(); return; }
             console.log('[AI智脑Pro] 开始请求 N1搜题');
-            setTimeout(function() {
-                cxaiQueryN1Tiku(questionText, options, type).then(function(n1Answers) {
+            n1Delay = setTimeout(function() {
+                n1Delay = null;
+                if (!active()) return;
+                cxaiQueryN1Tiku(questionText, options, type, dispatch).then(function(n1Answers) {
+                    if (!active()) return;
                     console.log('[AI智脑Pro] N1搜题返回:', JSON.stringify(n1Answers).slice(0, 200));
                     if (n1Answers && n1Answers.length > 0) {
                         console.log('[AI智脑Pro题库] N1搜题命中答案:', JSON.stringify(n1Answers).slice(0, 200));
                         var n1Processed = cxaiProcessN1Answer(n1Answers, options, type);
                         if (n1Processed !== null && n1Processed !== undefined) {
                             console.log('[AI智脑Pro题库] N1搜题已匹配，processed=' + JSON.stringify(n1Processed) + '，准备 resolve');
-                            resolve({ __n1Processed: true, result: n1Processed });
+                            finish({ __n1Processed: true, result: n1Processed });
                         } else {
                             console.log('[AI智脑Pro题库降级] N1 命中但匹配失败，降级到大学搜题酱');
                             _tryDxs();
@@ -9055,6 +9803,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                         _tryDxs();
                     }
                 }).catch(function(e) {
+                    if (!active()) return;
                     console.log('[AI智脑Pro题库异常] N1搜题请求异常:', e.message);
                     _tryDxs();
                 });
@@ -9063,7 +9812,8 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
         // 4. 大学搜题酱（完整搬运官方接口：图片搜题/文字搜题/题目解答/书本答案）
         // 严格按照原扩展 requestByContext 格式：FILE=FormData, POST=x-www-form-urlencoded, 无需签名
         function _tryDxs() {
-            if (!dxsOn) { _clearBankTimer(); resolve(null); return; }
+            if (!active()) return;
+            if (!dxsOn) { finish(null); return; }
 
             // 检查登录态
             var dxsCookie = cxai_dxsGetCookie();
@@ -9072,8 +9822,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
             if (!dxsLoggedIn) {
                 console.log('[题库跳过] 大学搜题酱 未登录，请点击侧边栏"扫码登录"');
                 cxai_logger('⚠️ 大学搜题酱未登录，请点击侧边栏"扫码登录"', 'orange');
-                _clearBankTimer();
-                return resolve(null);
+                return finish(null);
             }
             
             console.log('[题库请求] 使用大学搜题酱题库（已登录）');
@@ -9199,7 +9948,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                         headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8';
                     }
                     
-                    GM_xmlhttpRequest({
+                    dispatch({
                         method: method,
                         url: url,
                         headers: headers,
@@ -9217,7 +9966,6 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                                     // 注意：不自动清除 Cookie，避免用户每次都被迫重新登录
                                     // 更新 UI 提示用户
                                     _dxsResetLoginUI();
-                                    _clearBankTimer();
                                     return resolve(null);
                                 }
 
@@ -9225,35 +9973,29 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                                 if (res.errNo === 410004 || res.errstr === '命中反作弊') {
                                     console.log('[题库跳过] 大学搜题酱 反作弊拦截');
                                     cxai_logger('⚠️ 大学搜题酱触发反作弊，请稍后再试', 'orange');
-                                    _clearBankTimer();
                                     return resolve(null);
                                 }
 
                                 if (res.errNo === 0 && res.data) {
-                                    _clearBankTimer();
                                     return resolve(res.data);
                                 } else {
                                     console.log('[题库未命中] 大学搜题酱:', JSON.stringify(res).slice(0, 200));
-                                    _clearBankTimer();
                                     return resolve(null);
                                 }
                             } catch(e) {
                                 console.log('[题库失败] 大学搜题酱 解析响应失败:', e.message);
-                                _clearBankTimer();
                                 return resolve(null);
                             }
                         },
                         onerror: function() {
                             console.log('[题库失败] 大学搜题酱 网络错误');
-                            _clearBankTimer();
                             return resolve(null);
                         },
                         ontimeout: function() {
                             console.log('[题库失败] 大学搜题酱 超时');
-                            _clearBankTimer();
                             return resolve(null);
                         }
-                    });
+                    }, function () { resolve(null); });
                 });
             }
             
@@ -9265,6 +10007,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                 buildSolveFormData(),
                 true
             ).then(function(data) {
+                if (!active()) return;
                 console.log('[AI智脑Pro] 大学搜题酱题目解答返回:', data ? JSON.stringify(data).slice(0, 200) : 'null');
                 if (data) {
                     var answers = null;
@@ -9289,7 +10032,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                         if (_solveProcessed !== null && _solveProcessed !== undefined) {
                             answers.__source = '大学搜题酱';
                             // 命中且匹配成功，resolve 已验证结果，终止降级链路
-                            return resolve({ __bankProcessed: true, result: _solveProcessed, source: '大学搜题酱' });
+                            return finish({ __bankProcessed: true, result: _solveProcessed, source: '大学搜题酱' });
                         }
                         console.log('[题库降级] 大学搜题酱 题目解答命中但匹配失败，尝试文字搜题');
                     }
@@ -9303,6 +10046,7 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                     buildWholeSearchFormData(),
                     true
                 ).then(function(data) {
+                    if (!active()) return;
                     if (data) {
                         var answers = null;
                         if (data.answer) answers = [String(data.answer).trim()];
@@ -9319,16 +10063,20 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
                             // 同样先验证匹配，匹配失败视为未命中（交给外层 AI 兜底）
                             var _searchProcessed = cxaiProcessBankAnswer(answers, options, type, questionText);
                             if (_searchProcessed !== null && _searchProcessed !== undefined) {
-                                return resolve({ __bankProcessed: true, result: _searchProcessed, source: '大学搜题酱' });
+                                return finish({ __bankProcessed: true, result: _searchProcessed, source: '大学搜题酱' });
                             }
                             console.log('[题库未命中] 大学搜题酱 文字搜题命中但匹配失败');
                         }
                     }
                     
                     console.log('[题库未命中] 大学搜题酱 文字搜题无结果');
-                    return resolve(null);
+                    return finish(null);
             });
-            }).catch(function(e) { console.warn('[AI智脑Pro] 大学搜题酱请求异常:', e.message); _clearBankTimer(); resolve(null); });
+            }).catch(function(e) {
+                if (!active()) return;
+                console.warn('[AI智脑Pro] 大学搜题酱请求异常:', e.message);
+                finish(null);
+            });
         }
 
         // 启动题库查询链：icodef → N1 → 大学搜题酱
@@ -9336,12 +10084,19 @@ function cxaiQueryThirdPartyApi(questionText, options, type) {
     })
 }
 
-function cxaiIsGarbageAnswer(s, isFromBank) {
+function cxaiIsGarbageAnswer(s, isFromBank, answerType, optionTexts) {
     if (s == null) return true;
     var str = String(s).trim();
     if (str === '') return true;
     // 纯前缀无内容（如 "暂无答案"、"见解析"）— 前缀已在 _handleResponse 中剥离，这里兜底
     if (/^(有正确答案|正确答案|暂无答案|暂无|见解析|见答案|见详解|答案略|参考答案|详见解析|请查看解析)$/i.test(str)) return true;
+    var meta = typeof cxai_currentQuestionMeta === 'object' && cxai_currentQuestionMeta || {};
+    var isJudge = answerType === 3 || /判断|是非/.test(meta.typeName || '');
+    var choices = Array.isArray(optionTexts) ? optionTexts : Array.isArray(meta.options) ? meta.options : [];
+    // 题库的完整选项原文有明确语境，不应因包含“工作原理”等词而被误杀。
+    if (!isJudge && choices.some(function (option) { return typeof cxai_choiceText === 'function' ? cxai_choiceText(option, true) === cxai_choiceText(str, true) : String(option).trim() === str; })) return false;
+    var textAnswer = [2, 4, 5, 6, 7].indexOf(answerType) !== -1 || /填空|简答|论述|计算|写作|翻译|编程|材料/.test(meta.typeName || '');
+    if (textAnswer && (/^[+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?$/.test(str) || /^(?:C\+\+|[CF]#)$/i.test(str))) return false;
     // 精确匹配（必须完全等于这些才算垃圾，避免误杀含"略"、"无"的正常答案）
     // 注意：判断题语境下的 "正确/错误/对/错" 是合法答案，但不在此处放行——由 _handleResponse 按
     // "AI 可用则 AI 复核、AI 不可用则直接采用" 的策略决定，避免题库低质判断答案直接误导答题
@@ -9411,198 +10166,585 @@ function cxaiIsGarbageAnswer(s, isFromBank) {
 
 
 function cxaiProcessBankAnswer(answerList, optionsArr, type, questionText) {
-    if (!answerList || answerList.length === 0) { console.log('[AI智脑Pro题库] 答案列表为空'); return null; }
-    console.log('[AI智脑Pro题库] 处理答案 - 题型:', type, '| 答案:', JSON.stringify(answerList), '| 选项:', JSON.stringify(optionsArr));
-    if (questionText) console.log('[AI智脑Pro题库] 题干:', String(questionText).slice(0, 80));
-    // 在侧边栏日志中显示题库返回的原始答案，方便排查匹配问题
-    var _answerPreview = answerList.map(function(a) { return String(a); }).join(' | ');
-    console.log('[AI智脑Pro题库] 原始答案预览:', _answerPreview);
-    // ★ 将选项文本存入 meta，供回显检测识别正确答案
-    if (cxai_currentQuestionMeta && optionsArr && optionsArr.length > 0) {
-        cxai_currentQuestionMeta.options = optionsArr;
-    }
-
-    // 填空题/主观题/问答题/名词解释/论述题：直接返回答案文本
+    if (!Array.isArray(answerList) || !answerList.length) return null;
+    if (cxai_currentQuestionMeta && optionsArr && optionsArr.length) cxai_currentQuestionMeta.options = optionsArr;
     if (type === 2 || type === 4 || type === 5 || type === 6 || type === 7) {
-        // 数字索引类型也需转文本
-        return answerList.map(function(a) { return String(a); }).join('\n');
+        return answerList.map(function (answer) { return String(answer); }).join('\n');
     }
-
-    // 判断题
     if (type === 3) {
-        var ansText = String(answerList[0]);
-        // 数字：0=对/正确, 1=错/错误
-        if (typeof answerList[0] === 'number') {
-            return answerList[0] === 0 ? '正确' : '错误';
-        }
-        var truePattern = /(^|,)(正确|是|对|√|T|ri|true|A)(,|$)/;
-        var falsePattern = /(^|,)(错误|否|错|×|F|不是|wr|false|B)(,|$)/;
-        if (truePattern.test(ansText)) return '正确';
-        if (falsePattern.test(ansText)) return '错误';
-        return null;
+        var value = answerList[0];
+        var judge = typeof value === 'number' ? value === 0 ? 'true' : value === 1 ? 'false' : null : cxai_parseJudgeAnswer(value);
+        return judge === null ? null : judge === 'true' ? '正确' : '错误';
     }
-
-    // 单选题/多选题：数字索引直接用 + 字母→索引 + 文本匹配 + 模糊匹配
-
-    // ★ 垃圾答案过滤：剔除题库返回的无意义文本
-    answerList = answerList.filter(function(a) {
-        if (cxaiIsGarbageAnswer(a, true)) {
-            console.log('[AI智脑Pro题库] 过滤垃圾答案: "' + String(a) + '"');
-            return false; // 移除垃圾答案
-        }
-        // ★ 多选题答案不是合法的字母格式（应为 "A,B,C" 或 "ABC" 等）
-        var _aStr = String(a);
-        if (cxai_currentQuestionMeta && (cxai_currentQuestionMeta.typeName === '多选题' || cxai_currentQuestionMeta.typeName === '多项选择题') && _aStr.length > 2) {
-            // 合法格式: 纯字母如 "AB"、"A,B,C"、"A、B、D"、数字索引如 "0|2|3"
-            // ★ icodef.com 格式: 选项文本用 # 分隔（也合法）
-            var _isLegalMulti = /^[A-Ga-g\s,，、|;；]+$/.test(_aStr) || /^\d[\d\s|,;，、和]+$/.test(_aStr) || /^\d+$/.test(_aStr) || _aStr.indexOf('#') !== -1;
-            if (!_isLegalMulti) {
-                console.log('[AI智脑Pro] 多选题答案格式不合法，判为垃圾: "' + _aStr.slice(0, 40) + '"');
-                return false; // 移除不合法格式
-            }
-        }
-        return true; // 保留有效答案
-    });
-    console.log('[AI智脑Pro题库] 过滤后答案:', JSON.stringify(answerList));
-    if (answerList.length === 0) { console.log('[AI智脑Pro题库] 过滤后答案列表为空'); return null; }
-
-    var targetIndices = [];
-    var matchLog = [];
-    for (var k = 0; k < answerList.length; k++) {
-        var ans = answerList[k];
-        var matchedIdx = -1;
-
-        // ★ 题库返回数字索引时直接命中
-        if (typeof ans === 'number' && Number.isInteger(ans)) {
-            if (ans >= 0 && ans < (optionsArr ? optionsArr.length : 10)) {
-                targetIndices.push(ans);
-                console.log('[AI智脑Pro题库] 数字索引直接命中: 选项' + (ans + 1));
-                matchLog.push('答案"' + String(ans) + '"→数字索引→选项' + (ans + 1));
-                continue;
-            }
-        }
-
-        ans = String(ans);
-
-        // 字母索引匹配（如 "B" → 1, "d" → 3）
-        if (ans.length === 1 && /^[A-Ga-g]$/.test(ans)) {
-            targetIndices.push(ans.toUpperCase().charCodeAt(0) - 65);
-            matchLog.push('答案"' + ans + '"→字母索引→选项' + (ans.toUpperCase().charCodeAt(0) - 64));
-            continue;
-        }
-        // ★ 多选分隔符格式：选项文本用 # ; ； | ｜ 、 ， , 分隔（如 "选项A文本#选项B文本" 或 "A,B,C"）
-        // 单选题跳过：单选答案可能是 "4、8" 这种顿号分隔的文本，不应拆分
-        if (type !== 0 && optionsArr && optionsArr.length > 0 && /[#;；|｜、，,]/.test(ans)) {
-            var parts = ans.split(/[#;；|｜、，,]+/).map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
-            for (var pi = 0; pi < parts.length; pi++) {
-                var partText = parts[pi];
-                if (!partText) continue;
-                var partNorm = cxai_normalizeAnswerLoose(partText);
-                for (var pj = 0; pj < optionsArr.length; pj++) {
-                    var optNorm = cxai_normalizeAnswerLoose(optionsArr[pj].replace(/^[A-Z]\s*/, ''));
-                    if (optNorm === partNorm || optNorm.indexOf(partNorm) !== -1 || partNorm.indexOf(optNorm) !== -1) {
-                        if (targetIndices.indexOf(pj) === -1) targetIndices.push(pj);
-                        break;
-                    }
-                }
-            }
-            if (targetIndices.length > 0) {
-                matchLog.push('答案"' + ans.slice(0, 30) + '"→多选分隔符匹配→选项' + targetIndices.map(function(i) { return i + 1; }).join(','));
-                continue;
-            }
-        }
-        // 数字字符串（如 "2"）也当索引
-        if (/^\d+$/.test(ans)) {
-            var numIdx = parseInt(ans, 10);
-            if (numIdx >= 0 && numIdx < (optionsArr ? optionsArr.length : 10)) {
-                targetIndices.push(numIdx);
-                matchLog.push('答案"' + ans + '"→数字索引→选项' + (numIdx + 1));
-                continue;
-            }
-        }
-        // 文本精确匹配（优先精确相等，其次选最短匹配项，避免命中"拼正确答案"干扰项）
-        // 注意：此处的相等/包含判断使用严格归一化（不剥技术后缀），避免"存储技术"误命中"存储方式"
-        var found = false;
-        if (optionsArr) {
-            var _ansNorm = cxai_normalizeAnswer(ans);
-            var _bestIdx = -1, _bestLen = Infinity;
-            for (var j = 0; j < optionsArr.length; j++) {
-                var _optNorm = cxai_normalizeAnswer(optionsArr[j].replace(/^[A-Z]\s*/, ''));
-                if (_optNorm === _ansNorm || _optNorm.indexOf(_ansNorm) !== -1 || _ansNorm.indexOf(_optNorm) !== -1) {
-                    // 精确相等优先，否则选最短的选项（最直接的答案）
-                    if (_optNorm === _ansNorm) {
-                        _bestIdx = j;
-                        _bestLen = 0;
-                        break;
-                    }
-                    if (_optNorm.length < _bestLen) {
-                        _bestLen = _optNorm.length;
-                        _bestIdx = j;
-                    }
-                }
-            }
-            if (_bestIdx !== -1) {
-                targetIndices.push(_bestIdx);
-                found = true;
-                matchLog.push('答案"' + ans.slice(0, 20) + '"→文本匹配→选项' + (_bestIdx + 1));
-            }
-        }
-        // 模糊匹配 fallback
-        if (!found && ans.length >= 2 && optionsArr) {
-            var bestIdx = cxai_findBestFuzzyMatch(optionsArr, ans);
-            if (bestIdx !== -1) {
-                targetIndices.push(bestIdx);
-                matchLog.push('答案"' + ans.slice(0, 20) + '"→模糊匹配→选项' + (bestIdx + 1));
-            } else {
-                matchLog.push('答案"' + ans.slice(0, 20) + '"→未匹配');
-            }
-        }
-    }
-
-    if (targetIndices.length === 0) {
-        console.log('[AI智脑Pro题库] 无法匹配任何选项 | 匹配日志:', matchLog.join('; '));
-        return null;
-    }
-
-    console.log('[AI智脑Pro题库] 匹配日志:', matchLog.join('; '));
-    console.log('[AI智脑Pro题库] 最终匹配索引:', targetIndices);
-
-    // 单选：返回单个索引
-    if (type === 0) return targetIndices[0];
-    // 多选：返回去重后的索引数组
-    if (type === 1) {
-        var unique = [];
-        for (var u = 0; u < targetIndices.length; u++) {
-            if (unique.indexOf(targetIndices[u]) === -1) unique.push(targetIndices[u]);
-        }
-        return unique;
-    }
-    return targetIndices[0];
+    if (answerList.some(function (answer) { return cxaiIsGarbageAnswer(answer, true, type, optionsArr); })) return null;
+    return cxai_matchBankChoiceAnswers(answerList, optionsArr, type);
 }
 
 
-function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 0) {
-    // 每次调用时自动暴露到 window/top，确保划词搜题模块能找到
+var _cxaiAnswerScopes = { automatic: null, manual: null };
+var _cxaiProviderBackoff = Object.create(null);
+
+const CXAI_VISUAL_CONSENT_KEY = 'cxai:question-vision:consented-models:v1';
+const CXAI_VISUAL_ROOTS = '.questionLi,.Py-mian1,.TiMu,.question-item,.reading_answer,.singleQuesId,.whiteDiv,.ans-videoquiz';
+const CXAI_VISUAL_HEADERS = '.mark_name,.Py-m1-title,.Zy_TItle,.question-name,.reader_answer_tit,.ans-videoquiz-title';
+const CXAI_VISUAL_AREAS = CXAI_VISUAL_HEADERS + ',.stem_answer,.answerList,.Zy_ulTop,.option-list,.ans-videoquiz-opt,.question-content,.question-stem,.option-content';
+const CXAI_VISUAL_HIDDEN_AREAS = '[data-cxai-ui],.cxai-question-card,#cxai-log-panel,.ans-attach-name,.edui-editor,.subEditor,.answer-analysis,.standard-answer,.question-analysis,.stuName,.userName,.student-name,.user-info,.userinfo,.exam-user,[data-user-id],textarea,[contenteditable=true]';
+
+function cxai_questionVisualError(message) {
+    var error = new Error(message);
+    error.c = 0;
+    error._needsReview = true;
+    error._instant = true;
+    return error;
+}
+
+function cxai_questionVisualSetting(key, fallback) {
     try {
-        if (typeof window !== 'undefined' && !window.cxai_getAnswer) {
-            window.cxai_getAnswer = cxai_getAnswer;
-            console.log('[AI智脑Pro] 自动暴露 cxai_getAnswer 到 window');
+        var value = localStorage.getItem('cxaiSetting.' + key);
+        return value == null ? fallback : value === 'true';
+    } catch (_) { return fallback; }
+}
+
+function cxai_questionVisualText(value) {
+    return String(value == null ? '' : value).replace(/<[^>]+>/g, ' ')
+        .replace(/(?:https?:\/\/|data:image\/)\S+/gi, ' ').replace(/&(?:nbsp|#160|#xa0);/gi, ' ').trim();
+}
+
+function cxai_questionVisualPrompt(payload, snapshot) {
+    var allowed = { question: snapshot.text, options: snapshot.options };
+    try {
+        var parsed = JSON.parse(payload);
+        if (typeof parsed.type === 'string') allowed.type = cxai_questionVisualText(parsed.type);
+        if (typeof parsed.answer_format === 'string') allowed.answer_format = cxai_questionVisualText(parsed.answer_format);
+        if (Number.isInteger(parsed.blank_count) && parsed.blank_count > 0) allowed.blank_count = parsed.blank_count;
+        if (parsed.preserve_whitespace === true) allowed.preserve_whitespace = true;
+    } catch (_) {}
+    return JSON.stringify(allowed);
+}
+
+function cxai_visualEndpoint(endpoint) {
+    var raw = String(endpoint || '').trim();
+    if (!raw) return '';
+    try {
+        var input = new URL(raw);
+        if (input.username || input.password || input.hash) return '';
+        if (input.protocol !== 'https:' && !(input.protocol === 'http:' && /^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(input.hostname))) return '';
+        var query = input.search;
+        input.search = '';
+        var url = new URL(cxaiNormalizeEndpoint(input.href));
+        url.search = query;
+        return url.href;
+    } catch (_) { return ''; }
+}
+
+function cxai_visualModelIdentity(config) {
+    var endpoint = cxai_visualEndpoint(config && config.provider && config.provider.endpoint);
+    if (!endpoint || !config.key || !config.model) return '';
+    return JSON.stringify([String(config.key), String(config.model), endpoint]);
+}
+
+function cxai_readVisualConsents() {
+    try {
+        var value = typeof GM_getValue === 'function' ? GM_getValue(CXAI_VISUAL_CONSENT_KEY, []) : [];
+        return Array.isArray(value) ? value.filter(function (item) { return typeof item === 'string' && item.length < 4096; }).slice(-100) : [];
+    } catch (_) { return []; }
+}
+
+function cxai_visualModelAllowed(config) {
+    var identity = cxai_visualModelIdentity(config);
+    return !!identity && cxai_readVisualConsents().indexOf(identity) !== -1;
+}
+
+function cxai_visualModelCurrent(config) {
+    try {
+        return cxai_visualModelAllowed(config) &&
+            cxai_visualModelIdentity(config) === cxai_visualModelIdentity(cxaiGetProviderConfig());
+    } catch (_) { return false; }
+}
+
+async function cxai_setVisualModelAllowed(config, enabled) {
+    var identity = cxai_visualModelIdentity(config);
+    if (!identity) throw new Error('未选择模型，或其接口不是支持的 HTTPS / 本地 HTTP 地址');
+    if (typeof GM_setValue !== 'function') throw new Error('脚本管理器无法保存识图授权');
+    var values = cxai_readVisualConsents().filter(function (item) { return item !== identity; });
+    if (enabled === true) values.push(identity);
+    await GM_setValue(CXAI_VISUAL_CONSENT_KEY, values.slice(-100));
+    return enabled === true;
+}
+
+function cxai_questionVisualRoot(meta) {
+    var node = meta && (meta.questionRoot || meta.root);
+    if (node && !node.nodeType && node[0]) node = node[0];
+    if (!node || node.nodeType !== 1 || !node.ownerDocument || !node.matches || !node.querySelectorAll) return null;
+    var doc = node.ownerDocument;
+    if (node === doc.body || node === doc.documentElement || !node.matches(CXAI_VISUAL_ROOTS)) return null;
+    return node;
+}
+
+function cxai_questionVisualSingleRoot(root) {
+    if (!root || root.querySelectorAll(CXAI_VISUAL_ROOTS).length > 0) return false;
+    if (!root.matches('.whiteDiv')) return true;
+    // This class is also used for containers other than individual exam questions.
+    return root.querySelectorAll('.mark_name').length === 1 &&
+        root.querySelectorAll('#submitTest').length === 1 && root.querySelectorAll('.stem_answer').length === 1;
+}
+
+function cxai_questionVisualHasMarkup(value) {
+    return /<\s*(?:img|svg|canvas|math|mjx-container)\b/i.test(String(value || ''));
+}
+
+function cxai_questionVisualSnapshot(meta, questionText, options) {
+    var root = cxai_questionVisualRoot(meta);
+    var sourceText = String(questionText || meta && meta.questionText || '');
+    var optionTexts = Array.isArray(options) ? options.slice() : [];
+    var plainText = cxai_questionVisualText(sourceText);
+    var significantText = plainText.replace(/(?:单选题|多选题|判断题|填空题|简答题|论述题|计算题|图片题|根据[下此]图|如图所示|见图|请看图|看图|如图|随堂练习题|视频弹题)/g, '')
+        .replace(/[\s\d.．、,:：;；()（）[\]【】?？!！_\-分]+/g, '');
+    var elements = root ? Array.prototype.slice.call(root.querySelectorAll('img,canvas,svg,math,mjx-container')).filter(function (node) {
+        var view = node.ownerDocument && node.ownerDocument.defaultView;
+        try {
+            var area = node.closest(CXAI_VISUAL_AREAS);
+            if (!area || !root.contains(area) || node.closest(CXAI_VISUAL_HIDDEN_AREAS) || node.hidden || node.getAttribute('aria-hidden') === 'true') return false;
+            if (view && view.getComputedStyle) {
+                var style = view.getComputedStyle(node);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+            }
+            return true;
+        } catch (_) { return false; }
+    }) : [];
+    var doc = root && root.ownerDocument || null;
+    var frames = [], docHref = doc ? String(doc.URL || '') : '';
+    try {
+        var frameDocument = doc;
+        while (frameDocument && frameDocument.defaultView && frameDocument.defaultView.frameElement && frames.length < 12) {
+            var frame = frameDocument.defaultView.frameElement;
+            frames.push({ node: frame, document: frameDocument, src: frame.getAttribute('src') || '' });
+            frameDocument = frame.ownerDocument;
         }
-        if (typeof top !== 'undefined' && top !== window && !top.cxai_getAnswer) {
-            top.cxai_getAnswer = cxai_getAnswer;
-            console.log('[AI智脑Pro] 自动暴露 cxai_getAnswer 到 top');
+    } catch (_) {}
+    var hasVisual = elements.length > 0 || cxai_questionVisualHasMarkup(sourceText) ||
+        cxai_questionVisualHasMarkup(meta && meta.questionText) || optionTexts.some(cxai_questionVisualHasMarkup);
+    return {
+        meta: meta || null, root: root, document: doc, documentView: doc && doc.defaultView, frames: frames, documentHref: docHref,
+        href: typeof location !== 'undefined' ? String(location.href) : '',
+        questionId: String(meta && (meta.questionId || meta.id) || ''),
+        text: plainText, options: optionTexts.map(cxai_questionVisualText),
+        hasVisual: hasVisual, pureImage: hasVisual && significantText.length < 8, elements: elements,
+        sources: elements.map(function (node) { return node.getAttribute('src') || ''; }),
+        signature: [sourceText, optionTexts.join('\n'), elements.map(function (node) {
+            return String(node.getAttribute('src') || node.tagName || '');
+        }).join('\n')].join('\n')
+    };
+}
+
+function cxai_questionVisualCurrent(snapshot, scope) {
+    if (!snapshot || !scope || typeof scope.active !== 'function' || !scope.active()) return false;
+    if (snapshot.meta && scope.contextMeta && snapshot.meta !== scope.contextMeta) return false;
+    if (typeof location !== 'undefined' && snapshot.href !== String(location.href)) return false;
+    if (!snapshot.root || snapshot.root.isConnected === false || snapshot.root.ownerDocument !== snapshot.document) return false;
+    if (snapshot.documentHref !== String(snapshot.document.URL || '') || snapshot.document.defaultView !== snapshot.documentView) return false;
+    try {
+        if (snapshot.frames.some(function (entry) {
+            return entry.node.isConnected === false || entry.node.contentDocument !== entry.document || (entry.node.getAttribute('src') || '') !== entry.src;
+        })) return false;
+        return snapshot.elements.every(function (node, index) {
+            return node.isConnected !== false && snapshot.root.contains(node) && (node.getAttribute('src') || '') === snapshot.sources[index];
+        });
+    } catch (_) { return false; }
+}
+
+function cxai_waitQuestionVisual(promise, snapshot, scope, timeout, timeoutMessage) {
+    return new Promise(function (resolve, reject) {
+        var done = false, timer = null, poll = null;
+        var handle = { abort: function () { finish(cxai_questionVisualError('题目已切换或暂停，图题处理已取消')); } };
+        function finish(error, value) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            clearInterval(poll);
+            if (scope.release) scope.release(handle);
+            if (error) reject(error); else resolve(value);
         }
-    } catch (e) {
-        console.warn('[AI智脑Pro] 自动暴露失败:', e.message);
+        Promise.resolve(promise).then(function (value) {
+            if (!cxai_questionVisualCurrent(snapshot, scope)) finish(cxai_questionVisualError('题目已切换，图题结果已丢弃'));
+            else finish(null, value);
+        }, function (error) { finish(error && error._needsReview ? error : cxai_questionVisualError('图题处理失败，请手动核对')); });
+        if (!cxai_questionVisualCurrent(snapshot, scope)) { finish(cxai_questionVisualError('当前题目已失效，请重新处理')); return; }
+        if (scope.track) scope.track(handle);
+        if (done) return;
+        timer = setTimeout(function () { finish(cxai_questionVisualError(timeoutMessage)); }, Math.max(1, timeout));
+        poll = setInterval(function () {
+            if (!cxai_questionVisualCurrent(snapshot, scope)) finish(cxai_questionVisualError('题目已切换或暂停，图题结果已丢弃'));
+        }, 100);
+    });
+}
+
+function cxai_visualRasterElement(node, doc) {
+    var width = node.naturalWidth || node.width, height = node.naturalHeight || node.height;
+    if (!(width > 0 && height > 0)) throw cxai_questionVisualError('题目图片未加载，保留待核对');
+    var scale = Math.min(1, 1100 / width, 1400 / height);
+    var raster = doc.createElement('canvas');
+    raster.width = Math.max(1, Math.round(width * scale));
+    raster.height = Math.max(1, Math.round(height * scale));
+    var data;
+    try {
+        var ctx = raster.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, raster.width, raster.height);
+        ctx.drawImage(node, 0, 0, raster.width, raster.height);
+        data = raster.toDataURL('image/jpeg', 0.85);
+    } catch (_) { throw cxai_questionVisualError('题目图片受跨域限制或画布不可读，保留待核对'); }
+    if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(data) || data.length > 2 * 1024 * 1024) {
+        throw cxai_questionVisualError('题目图片超过局部截图限制，保留待核对');
     }
+    var image = doc.createElement('img');
+    image.src = data;
+    return image;
+}
+
+function cxai_cloneQuestionVisual(node, doc, sourceDoc, counts, root) {
+    if (node.nodeType === 3) return doc.createTextNode(node.nodeValue || '');
+    if (node.nodeType !== 1 || ++counts.nodes > 1000) return null;
+    var tag = String(node.tagName || '').toUpperCase();
+    if (/^(?:INPUT|TEXTAREA|BUTTON|IFRAME|VIDEO|AUDIO|SCRIPT|STYLE|FORM|TEMPLATE)$/.test(tag) ||
+        node !== root && node.matches(CXAI_VISUAL_HIDDEN_AREAS)) return null;
+    if (node === root) {
+        var safeRoot = doc.createElement('div');
+        var style = sourceDoc.defaultView && sourceDoc.defaultView.getComputedStyle(node);
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) return null;
+        for (var i = 0; i < node.childNodes.length; i++) {
+            var child = cxai_cloneQuestionVisual(node.childNodes[i], doc, sourceDoc, counts, root);
+            if (child) safeRoot.appendChild(child);
+        }
+        return safeRoot;
+    }
+    if (tag === 'IMG' || tag === 'CANVAS') {
+        if (++counts.images > 12) throw cxai_questionVisualError('题目图像过多，请手动核对');
+        return cxai_visualRasterElement(node, doc);
+    }
+    // Never clone active markup or attributes. SVG and MathML require a verified local renderer.
+    if (/^(?:SVG|MATH|MJX-CONTAINER)$/.test(tag)) throw cxai_questionVisualError('检测到尚不能可靠截图的公式或矢量图，请手动核对');
+    var target = doc.createElement(/^(?:DIV|P|SPAN|BR|B|STRONG|I|EM|U|SUB|SUP|PRE|CODE|UL|OL|LI|TABLE|THEAD|TBODY|TR|TD|TH|H1|H2|H3|H4)$/.test(tag) ? tag.toLowerCase() : 'span');
+    for (var j = 0; j < node.childNodes.length; j++) {
+        var copy = cxai_cloneQuestionVisual(node.childNodes[j], doc, sourceDoc, counts, root);
+        if (copy) target.appendChild(copy);
+    }
+    return target;
+}
+
+function cxai_createQuestionVisualPanel(snapshot) {
+    var doc = snapshot.document;
+    var panel = doc.createElement('div');
+    panel.setAttribute('data-cxai-visual-capture', '');
+    panel.style.cssText = 'all:initial;display:block;position:fixed;left:-10000px;top:0;width:720px;max-width:720px;box-sizing:border-box;padding:16px;background:#fff;color:#111;font:16px/1.5 sans-serif;overflow-wrap:anywhere;';
+    var areas = snapshot.elements.map(function (node) { return node.closest(CXAI_VISUAL_AREAS); }).filter(function (node, index, all) {
+        return node && all.indexOf(node) === index && !all.some(function (other) { return other !== node && other && other.contains(node); });
+    });
+    var counts = { nodes: 0, images: 0 };
+    var title = doc.createElement('p');
+    title.textContent = snapshot.text;
+    if (snapshot.text) panel.appendChild(title);
+    snapshot.options.forEach(function (option, index) {
+        var label = doc.createElement('div');
+        label.textContent = String.fromCharCode(65 + index) + '. ' + option;
+        panel.appendChild(label);
+    });
+    areas.forEach(function (area) {
+        var clean = cxai_cloneQuestionVisual(area, doc, doc, counts, area);
+        if (clean) panel.appendChild(clean);
+    });
+    if (counts.nodes > 1000 || !counts.images || counts.images > 12) throw cxai_questionVisualError('题目中没有可靠可截取的图，或图像过多，请手动核对');
+    panel.querySelectorAll('img').forEach(function (image) {
+        image.style.cssText = 'all:initial;display:block;max-width:100%;max-height:1100px;width:auto;height:auto;margin:6px auto;';
+    });
+    doc.body.appendChild(panel);
+    return panel;
+}
+
+function cxai_waitQuestionImages(images, detachments) {
+    return Promise.all(images.map(function (image) {
+        if (image.complete) return image.naturalWidth > 0 ? Promise.resolve() : Promise.reject(cxai_questionVisualError('题目图片加载失败，保留待核对'));
+        return new Promise(function (resolve, reject) {
+            function detach() { image.removeEventListener('load', loaded); image.removeEventListener('error', failed); }
+            function loaded() { detach(); if (image.naturalWidth > 0) resolve(); else failed(); }
+            function failed() { detach(); reject(cxai_questionVisualError('题目图片加载失败，保留待核对')); }
+            image.addEventListener('load', loaded, { once: true });
+            image.addEventListener('error', failed, { once: true });
+            detachments.push(detach);
+            if (image.complete) loaded();
+        });
+    }));
+}
+
+function cxai_prepareQuestionVisual(snapshot, scope) {
+    if (!snapshot || !snapshot.hasVisual) return Promise.resolve(null);
+    if (!snapshot.root || !cxai_questionVisualSingleRoot(snapshot.root) || !snapshot.elements.length) {
+        return Promise.reject(cxai_questionVisualError('未定位到单题图像区域，本题保留待核对'));
+    }
+    if (!cxai_questionVisualCurrent(snapshot, scope)) return Promise.reject(cxai_questionVisualError('题目上下文已变化，停止截图'));
+    if (typeof html2canvas !== 'function') return Promise.reject(cxai_questionVisualError('题目截图组件未就绪，图题保留待核对'));
+    var cache = scope._cxaiQuestionVisual;
+    if (cache && cache.root === snapshot.root && cache.meta === snapshot.meta && cache.signature === snapshot.signature) return cache.promise;
+    var budget = function (limit) { return Math.max(1, Math.min(limit, typeof scope.remaining === 'function' ? scope.remaining() : limit)); };
+    var images = snapshot.elements.filter(function (node) { return String(node.tagName || '').toUpperCase() === 'IMG'; });
+    var listeners = [], panel = null;
+    var prepared = cxai_waitQuestionVisual(cxai_waitQuestionImages(images, listeners), snapshot, scope, budget(3500), '题目图片尚未加载，请稍后核对').then(function () {
+        if (!cxai_questionVisualCurrent(snapshot, scope)) throw cxai_questionVisualError('当前题目已变化，停止截图');
+        panel = cxai_createQuestionVisualPanel(snapshot);
+        return cxai_waitQuestionVisual(cxai_waitQuestionImages(Array.prototype.slice.call(panel.querySelectorAll('img')), listeners),
+            snapshot, scope, budget(3500), '题目图片无法可靠渲染，请手动核对');
+    }).then(function () {
+        if (!cxai_questionVisualCurrent(snapshot, scope)) throw cxai_questionVisualError('当前题目已变化，停止截图');
+        var rect = panel.getBoundingClientRect();
+        var width = Math.ceil(rect.width), height = Math.ceil(rect.height);
+        if (!(width > 0 && height > 0) || height > 4800) throw cxai_questionVisualError('单题局部内容超过截图限制，请手动核对');
+        var scale = Math.min(1.5, 1600 / width, 2400 / height, Math.sqrt(3000000 / (width * height)));
+        return cxai_waitQuestionVisual(html2canvas(panel, {
+            allowTaint: false, useCORS: false, backgroundColor: '#ffffff', logging: false, imageTimeout: 3000,
+            width: width, height: height, scale: scale,
+            onclone: function (_, clone) {
+                clone.style.left = '0';
+                clone.style.position = 'absolute';
+            }
+        }), snapshot, scope, budget(8000), '题目截图超时，请手动核对');
+    }).then(function (canvas) {
+        if (!cxai_questionVisualCurrent(snapshot, scope)) throw cxai_questionVisualError('旧题目截图已丢弃');
+        if (!canvas || !(canvas.width > 0 && canvas.height > 0) || canvas.width > 2400 || canvas.height > 2400 || canvas.width * canvas.height > 3200000) {
+            throw cxai_questionVisualError('题目截图尺寸异常，请手动核对');
+        }
+        var imageData;
+        try { imageData = canvas.toDataURL('image/jpeg', 0.85); } catch (_) { throw cxai_questionVisualError('题目图片跨域受限，无法取得可靠截图'); }
+        if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(String(imageData)) || imageData.length > 4 * 1024 * 1024) {
+            throw cxai_questionVisualError('题目截图无效或超过4MiB，保留待核对');
+        }
+        return { imageData: imageData, snapshot: snapshot };
+    }).finally(function () {
+        listeners.forEach(function (detach) { detach(); });
+        if (panel) panel.remove();
+    });
+    scope._cxaiQuestionVisual = { root: snapshot.root, meta: snapshot.meta, signature: snapshot.signature, promise: prepared };
+    return prepared;
+}
+
+
+function cxai_getRequestApiKey(providerKey, provider, selectedConfig) {
+    var key = '';
+    try { key = (JSON.parse(localStorage.getItem('cxaiSetting.apiKeys') || '{}'))[providerKey] || ''; } catch (_) {}
+    if (!key && selectedConfig && providerKey === selectedConfig.key) key = selectedConfig.apiKey || '';
+    if (!key && provider && provider.isCustom) key = provider.apiKey || '';
+    return key;
+}
+
+function cxai_answerBudget(modelCount, rawMode) {
+    var count = Math.max(1, Math.min(10, Number(modelCount) || 1));
+    return Math.min(600000, count * 120000 + (rawMode ? 30000 : 90000));
+}
+
+function cxai_parseRetryAfter(headers, now) {
+    var match = String(headers || '').match(/(?:^|\r?\n)retry-after\s*:\s*([^\r\n]+)/i);
+    if (!match) return 15000;
+    var value = match[1].trim(), delay;
+    if (/^\d+(?:\.\d+)?$/.test(value)) delay = Number(value) * 1000;
+    else delay = Date.parse(value) - (now == null ? Date.now() : now);
+    return isFinite(delay) ? Math.max(1000, Math.min(86400000, delay)) : 15000;
+}
+
+function cxai_answerServiceKey(url) {
+    try { return new URL(url).origin; } catch (_) { return String(url || '').replace(/\/+$/, ''); }
+}
+
+function cxai_answerSwitchError(key, cancelled) {
+    var image = key === 'autoQuestionImage';
+    var error = new Error(key === 'aiAnswerEnabled' ? '自动 AI 已关闭，当前模型请求已停止' : image ? '自动图片题已关闭，图片题保留待核对' :
+        cancelled ? '自动搜题总开关已关闭，当前自动查询已停止' :
+            '自动搜题总开关已关闭（设置 → 自动搜题），未查询题库或模型');
+    error.c = 0;
+    error._instant = true;
+    if (image) error._needsReview = true;
+    error._answerSwitch = key;
+    if (cancelled) error._cancelled = true;
+    return error;
+}
+
+function cxai_applyAnswerSwitch(key, enabled) {
+    if (key === 'sub' && enabled) {
+        cxai_clearChapterDraftLeave();
+        if (typeof _cxaiStudyChapterConfirmation !== 'undefined' && _cxaiStudyChapterConfirmation) _cxaiStudyChapterConfirmation.cancel();
+    }
+    if (key === 'searchEnabled' && enabled && typeof _cxaiStudyChapterConfirmation !== 'undefined' &&
+        _cxaiStudyChapterConfirmation) _cxaiStudyChapterConfirmation.cancel();
+    if (enabled || !_cxaiAnswerScopes) return;
+    var scope = _cxaiAnswerScopes.automatic;
+    if (scope && (key === 'searchEnabled' || key === 'autoQuestionImage' && scope.visual ||
+        key === 'aiAnswerEnabled' && scope.usesAI)) {
+        scope.cancel(cxai_answerSwitchError(key, true));
+    }
+    if (key === 'searchEnabled' && typeof cxai_getActiveTaskScope === 'function' &&
+        typeof cxai_skipDisabledChapterQuiz === 'function') {
+        cxai_skipDisabledChapterQuiz(cxai_getActiveTaskScope());
+    }
+}
+
+// 设置面板和当前题可能运行在不同的 iframe 沙箱里。
+function cxai_watchAnswerSwitches() {
+    if (typeof GM_addValueChangeListener !== 'function' || typeof localStorage._getPrefix !== 'function') return;
+    ['searchEnabled', 'autoQuestionImage', 'aiAnswerEnabled', 'courseAutoNavigate', 'sub'].forEach(function (key) {
+        try {
+            GM_addValueChangeListener(localStorage._getPrefix() + 'cxaiSetting.' + key, function (_, oldValue, value, remote) {
+                if (!remote || value === oldValue) return;
+                if ((key === 'searchEnabled' || key === 'sub') && typeof cxai_refreshAnswerSettingsVisibility === 'function') {
+                    if (typeof document !== 'undefined') cxai_refreshAnswerSettingsVisibility(document);
+                    try { if (top.document !== document) cxai_refreshAnswerSettingsVisibility(top.document); } catch (_) {}
+                }
+                if (key === 'sub') { cxai_applyAnswerSwitch(key, value === 'true'); return; }
+                if (key === 'courseAutoNavigate') {
+                    if (value === 'false') cxai_stopStudyNavigation();
+                    else if (value === 'true') cxai_resumeStudyNavigation();
+                } else if (value === 'true' || value === 'false') cxai_applyAnswerSwitch(key, value === 'true');
+            });
+        } catch (_) {}
+    });
+}
+cxai_watchAnswerSwitches();
+
+function cxai_cancelAnswerRequests(rawMode, reason) {
+    if (!_cxaiAnswerScopes) return;
+    var channels = rawMode == null ? ['automatic', 'manual'] : [rawMode ? 'manual' : 'automatic'];
+    channels.forEach(function (channel) {
+        var scope = _cxaiAnswerScopes[channel];
+        if (scope) scope.cancel({ c: 0, _instant: true, _cancelled: true,
+            _paused: reason === 'paused', message: reason === 'paused' ? '任务已暂停，请恢复后重试本题' : (reason || '请求已取消') });
+    });
+}
+
+function cxai_waitForAnswerResume(restart, reject, meta, href, visual) {
+    var waiting = true, timer = null;
+    function close() {
+        if (!waiting) return;
+        waiting = false;
+        clearInterval(timer);
+        if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('pagehide', leaving);
+        if (_cxaiAnswerScopes.automatic === waiter) _cxaiAnswerScopes.automatic = null;
+    }
+    function cancel(error) {
+        if (!waiting || error && error._paused) return;
+        close();
+        reject(error || { c: 0, _instant: true, _cancelled: true, message: '题目已切换，暂停中的请求已取消' });
+    }
+    function leaving() { cancel({ c: 0, _instant: true, _cancelled: true, message: '页面已离开，暂停中的请求已取消' }); }
+    var waiter = { close: close, cancel: cancel, visual: visual };
+    _cxaiAnswerScopes.automatic = waiter;
+    timer = setInterval(function () {
+        if (!waiting) return;
+        if (typeof location !== 'undefined' && String(location.href) !== href) { leaving(); return; }
+        if (meta && typeof cxai_currentQuestionMeta !== 'undefined' && cxai_currentQuestionMeta !== meta) { cancel(); return; }
+        if (localStorage.getItem('cxaiSetting.searchEnabled') === 'false') { cancel(cxai_answerSwitchError('searchEnabled', true)); return; }
+        if (visual && !cxai_questionVisualSetting('autoQuestionImage', true)) { cancel(cxai_answerSwitchError('autoQuestionImage', true)); return; }
+        if (!cxai_isPaused()) { close(); restart(); }
+    }, 250);
+    if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', leaving);
+    return waiter;
+}
+
+function cxai_createAnswerScope(rawMode, budgetMs, onCancel) {
+    if (!_cxaiAnswerScopes) _cxaiAnswerScopes = { automatic: null, manual: null };
+    if (!_cxaiProviderBackoff) _cxaiProviderBackoff = Object.create(null);
+    var channel = rawMode ? 'manual' : 'automatic';
+    cxai_cancelAnswerRequests(rawMode, '已取消上一道题的过期请求');
+    var handles = [], timers = [], open = true;
+    var meta = typeof cxai_currentQuestionMeta !== 'undefined' ? cxai_currentQuestionMeta : null;
+    var href = typeof location !== 'undefined' ? String(location.href) : '';
+    var taskScope = !rawMode && typeof cxai_getActiveTaskScope === 'function' ? cxai_getActiveTaskScope() : null;
+    var unbindTaskScope = null;
+    var deadline = Date.now() + Math.max(1, budgetMs);
+    var poll = null;
+    function close() {
+        if (!open) return;
+        open = false;
+        if (poll !== null) clearInterval(poll);
+        if (unbindTaskScope) unbindTaskScope();
+        timers.forEach(clearTimeout);
+        timers = [];
+        if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('pagehide', leaving);
+        if (_cxaiAnswerScopes[channel] === scope) _cxaiAnswerScopes[channel] = null;
+        var pending = handles.slice();
+        handles = [];
+        pending.forEach(function (handle) { try { if (handle && typeof handle.abort === 'function') handle.abort(); } catch (_) {} });
+    }
+    function cancel(error) {
+        if (!open) return;
+        close();
+        onCancel(error || { c: 0, _instant: true, _cancelled: true, message: '请求已取消' });
+    }
+    function leaving() { cancel({ c: 0, _instant: true, _cancelled: true, message: '页面已离开，请求已取消' }); }
+    function active() {
+        if (!open) return false;
+        if (!rawMode && localStorage.getItem('cxaiSetting.searchEnabled') === 'false') {
+            cancel(cxai_answerSwitchError('searchEnabled', true));
+        } else if (!rawMode && scope.visual && !cxai_questionVisualSetting('autoQuestionImage', true)) {
+            cancel(cxai_answerSwitchError('autoQuestionImage', true));
+        } else if (!rawMode && scope.usesAI && localStorage.getItem('cxaiSetting.aiAnswerEnabled') === 'false') {
+            cancel(cxai_answerSwitchError('aiAnswerEnabled', true));
+        } else if (Date.now() >= deadline) {
+            cancel({ c: 666, _timeout: true, message: '本题请求已达到总时限，请检查后重试' });
+        } else if (!rawMode && typeof cxai_isPaused === 'function' && cxai_isPaused()) {
+            cancel({ c: 0, _instant: true, _cancelled: true, _paused: true, message: '任务已暂停，请恢复后重试本题' });
+        } else if (typeof location !== 'undefined' && String(location.href) !== href) {
+            leaving();
+        } else if (!rawMode && meta && typeof cxai_currentQuestionMeta !== 'undefined' && cxai_currentQuestionMeta !== meta) {
+            cancel({ c: 0, _instant: true, _cancelled: true, message: '题目已切换，旧请求已取消' });
+        }
+        return open;
+    }
+    var scope = {
+        active: active,
+        contextMeta: meta,
+        contextHref: href,
+        remaining: function () { return Math.max(0, deadline - Date.now()); },
+        close: close,
+        cancel: cancel,
+        model: null,
+        visual: false,
+        usesAI: false,
+        track: function (handle) {
+            if (!handle) return;
+            if (!open) { try { if (typeof handle.abort === 'function') handle.abort(); } catch (_) {} }
+            else handles.push(handle);
+        },
+        release: function (handle) { var i = handles.indexOf(handle); if (i !== -1) handles.splice(i, 1); },
+        schedule: function (callback, delay) {
+            if (!active()) return null;
+            var timer = setTimeout(function () {
+                var i = timers.indexOf(timer);
+                if (i !== -1) timers.splice(i, 1);
+                if (active()) callback();
+            }, Math.max(0, delay || 0));
+            timers.push(timer);
+            return timer;
+        }
+    };
+    _cxaiAnswerScopes[channel] = scope;
+    if (taskScope) unbindTaskScope = taskScope.onCleanup(function () {
+        cancel({ c: 0, _instant: true, _cancelled: true, message: '原课程任务已停止，旧请求已取消' });
+    });
+    if (!open) return scope;
+    poll = setInterval(active, 250);
+    if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', leaving);
+    return scope;
+}
+
+if (typeof cxaiPrivateBridge !== 'undefined') cxaiPrivateBridge.cancelAnswer = cxai_cancelAnswerRequests;
+
+function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 0) {
+    var preserveWhitespace = Boolean(_q && _q.preserveWhitespace);
+    cxaiPrivateBridge.getAnswer = cxai_getAnswer;
     if (!rawMode && cxai_isPaused()) {
         console.log('[AI智脑Pro] cxai_getAnswer: 已暂停');
         return Promise.reject({ 'c': 0, _instant: true, _paused: true });
     }
-    // 搜题总开关：关闭时静默跳过，但 rawMode（划词搜题）不受限制
+    // 总开关不会影响手动划词，但自动入口需要可展示的拦截原因。
     if (!rawMode && localStorage.getItem('cxaiSetting.searchEnabled') === 'false') {
-        console.log('[AI智脑Pro] cxai_getAnswer: 搜题总开关关闭');
-        return Promise.reject({ 'c': 0, _instant: true });
+        return Promise.reject(cxai_answerSwitchError('searchEnabled', false));
     }
     // 兼容: _q 既可为字符串(旧调用),也可为 cxai_buildPrompt() 返回的 { payload, display } 对象
     let _payload, _display
@@ -9620,7 +10762,7 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
         if (_m.total) _qPrefix += '/' + _m.total
         _qPrefix += '题 [' + (_m.typeName || '未知') + '] '
     }
-    cxai_logger(_qPrefix + '题目:' + _display, 'pink')
+    cxai_logger(cxai_logQuestion(_qPrefix + '题目:' + _display), 'pink')
     cxaiCfg._lastAnswerIsAi = false;  // 默认按题库节奏；若本次由 AI 命中，_handleResponse 会置为 true
     // 答题节奏提示（仅本次会话首次提示一次，用户已知道自己设了什么，逐题重复纯属刷屏）
     var _bankSec = (parseFloat(localStorage.getItem('cxaiSetting.time')) || 2.5)
@@ -9632,11 +10774,62 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
     // 在日志中插入一条 "AI 思考中..." 占位行, 拿到响应后原地替换为答案/错误, 避免独立提示框反复出现/消失
     let _thinkingHtml = 'AI 思考中...' + (retryCount > 0 ? '（第' + (retryCount + 1) + '次）' : '')
     let $thinkingLog = cxai_logger(_thinkingHtml, 'gray')
-    return new Promise((resolve, reject) => {
+    return new Promise((_resolve, _reject) => {
         let _u = cxai_getCk('_uid') || cxai_getCk('UID')
-        let requestCompleted = false;  // 标记请求是否已完成
-        let _bankJudgeFallback = null; // 题库判断题答案暂存（AI 复核失败时的兜底，见 _handleError）
-        let longWaitTimer = null;  // 长时间等待定时器
+        let requestCompleted = false;
+        let _bankJudgeFallback = null;
+        let _questionVisual = null;
+        let _visualSnapshot = null;
+        let longWaitTimer = null;
+        let requestScope = null;
+        let settled = false;
+        function finish() {
+            requestCompleted = true;
+            clearTimeout(longWaitTimer);
+            if (requestScope) requestScope.close();
+        }
+        function resolve(answer) {
+            if (settled) return;
+            settled = true;
+            var model = requestScope && requestScope.model;
+            if (!rawMode && requestScope && typeof cxai_recordFormulaForReview === 'function') {
+                try { cxai_recordFormulaForReview(answer, requestScope.contextMeta); } catch (_) {}
+            }
+            finish();
+            if (rawMode && model) {
+                _resolve({ _answer: answer, _modelIndex: model.index, _nextModelIndex: model.index + 1,
+                    _modelCount: model.count, _sequenceKey: model.sequenceKey, _modelKey: model.key, _modelLabel: model.label });
+            } else _resolve(answer);
+        }
+        function reject(error) {
+            if (settled) return;
+            settled = true;
+            finish();
+            _reject(error);
+        }
+        function finishQuestionTimeout() {
+            if (settled) return;
+            if (!rawMode && localStorage.getItem('cxaiSetting.searchEnabled') === 'false') {
+                reject(cxai_answerSwitchError('searchEnabled', true));
+                return;
+            }
+            if (!rawMode && requestScope && requestScope.visual && !cxai_questionVisualSetting('autoQuestionImage', true)) {
+                reject(cxai_answerSwitchError('autoQuestionImage', true));
+                return;
+            }
+            var sameQuestion = requestScope && requestScope.contextMeta === cxai_currentQuestionMeta;
+            var samePage = typeof location === 'undefined' || requestScope && requestScope.contextHref === String(location.href);
+            if (!rawMode && sameQuestion && samePage && !cxai_isPaused() && _bankJudgeFallback && _bankJudgeFallback.answer) {
+                var fallback = _bankJudgeFallback.answer;
+                cxaiCfg._lastAnswerIsAi = false;
+                cxai_updateLogEntry($thinkingLog, 'AI 复核达到时限，采用题库答案：' + (_bankJudgeFallback.display || fallback), 'orange');
+                _bankJudgeFallback = null;
+                resolve(fallback);
+                return;
+            }
+            cxai_updateLogEntry($thinkingLog, '本题请求达到总时限，已取消未完成请求；请检查后重试', 'red');
+            reject({ c: 666, _timeout: true, message: '本题请求超时' });
+        }
 
         // 按用户设置的搜题间隔节流：计算本次需要等待的 ms，并预订下一次可发起时间
         // rawMode（划词搜题）不参与节流，不受自动答题间隔限制
@@ -9644,35 +10837,38 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
         if (!isFinite(_intervalSec) || _intervalSec < 0) _intervalSec = rawMode ? 0 : ((cxaiCfg && cxaiCfg.reqIntervalTime) || 0)
         let _intervalMs = Math.min(60000, _intervalSec * 1000)
         let _nowTs = Date.now()
-        let _waitMs = Math.max(0, _cxaiNextAiAllowedAt - _nowTs)
+        let _waitMs = rawMode ? 0 : Math.max(0, _cxaiNextAiAllowedAt - _nowTs)
         // 预订下一次最早可发起时刻：当前/解锁时间 + 间隔（rawMode 不预订，不影响后续节流）
         if (!rawMode) _cxaiNextAiAllowedAt = Math.max(_nowTs, _cxaiNextAiAllowedAt) + _intervalMs
         if (_waitMs > 0 && !rawMode) {
             cxai_updateLogEntry($thinkingLog, '搜题间隔限制，等待 ' + Math.round(_waitMs / 1000) + 's 后发起请求...', 'gray')
         }
 
-        // 设置监控定时器（必须大于所有请求总超时时间，避免抢先触发导致无效重试）
-        // 题库总超时：3个×15秒 = 45秒；AI请求超时：120秒；总计约165秒
-        longWaitTimer = setTimeout(() => {
-            if (!requestCompleted) {
-                requestCompleted = true;  // 标记为已完成，避免处理旧响应
-                // 简答题/主观题只重试1次（AI响应慢时避免等待过久）
-                var maxRetry = (_t === 4 || _t === 5 || _t === 6) ? 1 : 2;
-                if (retryCount >= maxRetry) {
-                    // 超过最大重试次数，跳过此题
-                    cxai_updateLogEntry($thinkingLog, '请求超时已重试' + (retryCount + 1) + '次仍失败，跳过此题', 'red')
-                    reject({ 'c': 0 })
-                } else {
-                    // 原地把 "AI 思考中" 行替换为重试提示, 不再追加新日志
-                    cxai_updateLogEntry($thinkingLog, '请求超时未响应，正在重试...（第' + (retryCount + 1) + '次重试）', 'orange')
-                    // 重新发起请求(递归调用会创建新的 "思考中" 行)；透传 rawMode / skipModelIdx，避免划词搜题与换模型重试退化为普通模式
-                    cxai_getAnswer(_t, _q, retryCount + 1, rawMode, skipModelIdx).then(resolve).catch(reject)
-                }
+        var _budgetModelCount = 1;
+        try {
+            var _budgetConfig = cxaiGetProviderConfig();
+            _budgetModelCount = cxai_buildRetrySequence(_budgetConfig.key, _budgetConfig.model).length || 1;
+        } catch (_) {}
+        requestScope = cxai_createAnswerScope(rawMode, cxai_answerBudget(_budgetModelCount, rawMode) + _waitMs, function (error) {
+            if (settled) return;
+            if (error._timeout) { finishQuestionTimeout(); return; }
+            cxai_updateLogEntry($thinkingLog, error.message || '请求已取消', error._cancelled ? 'orange' : 'red');
+            if (error._paused && !rawMode) {
+                requestCompleted = true;
+                clearTimeout(longWaitTimer);
+                cxai_waitForAnswerResume(function () {
+                    cxai_getAnswer(_t, _q, retryCount, rawMode, skipModelIdx).then(resolve).catch(reject);
+                }, reject, requestScope.contextMeta, requestScope.contextHref, requestScope.visual);
+                return;
             }
-        }, 200000 + _waitMs);  // 200秒 = 200000毫秒（大于题库45秒+AI120秒=165秒）
+            reject(error);
+        });
+        longWaitTimer = setTimeout(function () {
+            finishQuestionTimeout();
+        }, requestScope.remaining());
 
-        setTimeout(function () {
-        if (requestCompleted) return; // 若已因 5 分钟超时进入重试，则不再发送本次请求
+        requestScope.schedule(function () {
+        if (requestCompleted) return;
 
         // 请求实际发起前，若节流等待行还在显示，更新为"思考中"
         if (_waitMs > 0) {
@@ -9688,13 +10884,10 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
         var _hasQuestionBank = localStorage.getItem('cxaiSetting.icodefEnabled') === 'true'
             || localStorage.getItem('cxaiSetting.n1Enabled') === 'true'
             || localStorage.getItem('cxaiSetting.dxsEnabled') === 'true';
-        var _hasAI = !!(_useProvider);
-        if (!_hasQuestionBank && !_hasAI) {
-            cxai_updateLogEntry($thinkingLog, '请先在「模型」Tab 添加模型，或开启题库', 'red')
-            reject({ 'c': 0 })
-            return
-        }
-
+        var _hasAI = cxai_buildRetrySequence(_cfg.key, _cfg.model).some(function (item) {
+            var provider = cxai_findProviderByKey(item.key);
+            return !!cxai_getRequestApiKey(item.key, provider, _cfg);
+        });
         // 自适应参数
         var _adapt = cxaiGetModelParams(_t);
         var _reqOpts = { model: _cfg.model, temperature: _adapt.temperature, maxTokens: _adapt.maxTokens, topP: _adapt.topP };
@@ -9714,153 +10907,18 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
                 resolve(answer);
                 return;
             }
-            var _ans = isFromBank ? answer.trim() : answer.replace(/[。.]$/, '').replace(/^[A-Z]\s*\n\s*/, '').trim();
-
-            // ★ 题目回显检测（增强版）：如果答案与题目有大量文本重叠，说明AI在复述题目
-            if (!isFromBank && cxai_currentQuestionMeta && cxai_currentQuestionMeta.questionText) {
-                var _qFull = cxai_currentQuestionMeta.questionText.trim();
-                if (_qFull.length > 10 && _ans.length > 10) {
-                    // 计算答案与题目的重叠字符数
-                    var _overlapCount = 0;
-                    var _checkFragments = function(src, target) {
-                        var count = 0;
-                        for (let fi = 0; fi <= src.length - 8; fi++) {
-                            if (target.indexOf(src.substring(fi, fi + 8)) !== -1) count++;
-                        }
-                        return count;
-                    };
-                    _overlapCount = Math.max(_checkFragments(_ans, _qFull), _checkFragments(_qFull, _ans));
-                    // 如果重叠片段超过5个（约40字重叠），判定为题目回显
-                    if (_overlapCount > 5) {
-                        console.log('[AI智脑Pro] 检测到答案回显题目(重叠' + _overlapCount + '段): "' + _ans.slice(0, 40) + '..."');
-                        _ans = '';
-                    }
+            var _ans = typeof answer === 'string' ? answer : String(answer == null ? '' : answer);
+            if (!preserveWhitespace) {
+                _ans = _ans.trim();
+                if (!isFromBank && !/^\s*\[/.test(_ans)) {
+                    _ans = _ans.replace(/^(?:正确答案|参考答案|该题答案|答案)\s*[:：]\s*/, '');
                 }
             }
-
-            // ★ 剥离 AI 常见答案前缀（"正确答案："、"答案："、"参考答案：" 等），防止长答案被误判垃圾
-            if (!isFromBank && _ans.length > 0) {
-                var _stripped = _ans.replace(/^(有正确答案|正确答案|参考答案|答案|该题答案)\s*[：:，,。\s]*/i, '').trim();
-                if (_stripped.length > 0 && _stripped.length < _ans.length) {
-                    console.log('[AI智脑Pro] 剥离答案前缀: "' + _ans.slice(0, 30) + '..." → "' + _stripped.slice(0, 30) + '..."');
-                    _ans = _stripped;
-                }
-            }
-
-            // ★ 检测AI推理/无法回答的情况（如 "图片无法直接查看"、"需要基于...来推理"）
-            if (!isFromBank && _ans.length > 15) {
-                if (/图片.*无法|无法.*查看|无法.*识别|需要.*推理|基于.*推理|但我.*无法|我无法.*确定/.test(_ans)) {
-                    console.log('[AI智脑Pro] 检测到AI无法回答(图片/推理): "' + _ans.slice(0, 50) + '..."');
-                    _ans = ''; // 清空，触发垃圾检测
-                }
-            }
-
-            // ★ 增强：从长解释文本中提取答案字母
-            if (!isFromBank && _ans.length > 3) {
-                var _directM = _ans.match(/答案[是为：:\s]*([A-Ga-g])\b/) ||
-                               _ans.match(/选[择了取]?[：:\s]*([A-Ga-g])\b/) ||
-                               _ans.match(/正确[答选][案项]?[是为：:\s]*([A-Ga-g])\b/);
-                if (_directM && _directM[1]) {
-                    console.log('[AI智脑Pro] 从解释中提取答案(字母): "' + _ans.slice(0, 40) + '..." \u2192 ' + _directM[1].toUpperCase());
-                    _ans = _directM[1].toUpperCase();
-                }
-                if (_ans.length > 3) {
-                    var _quotedM = _ans.match(/[\u201c\u201d"']([A-Ga-g])[\u201c\u201d"']/);
-                    if (_quotedM && _quotedM[1]) {
-                        console.log('[AI智脑Pro] 从解释中提取答案(引号字母): "' + _ans.slice(0, 40) + '..." \u2192 ' + _quotedM[1].toUpperCase());
-                        _ans = _quotedM[1].toUpperCase();
-                    }
-                }
-            }
-            
-            // ★ 从解释性文本中提取答案（如 "正确选项是B，对应"IP"" → "IP"）
-            if (!isFromBank && _ans.length > 10) {
-                var _m = null;
-                // 模式1: 提取末尾引号内容（最精确，如 '...应该是"IP"' → "IP"）
-                _m = _ans.match(/[""「]([^""」]{1,30})[""」]\s*$/);
-                if (_m && _m[1]) {
-                    console.log('[AI智脑Pro] 从解释中提取答案(引号): "' + _ans.slice(0, 40) + '..." → "' + _m[1] + '"');
-                    _ans = _m[1];
-                } else {
-                    // 模式2: "对应X" 或 "答案为X"（如 "对应IP"）
-                    _m = _ans.match(/(?:对应|答案为|选[择为])\s*[：:为]?\s*[""「]?([^""」,，。.\s]{1,20})/i);
-                    if (_m && _m[1]) {
-                        console.log('[AI智脑Pro] 从解释中提取答案(对应): "' + _ans.slice(0, 40) + '..." → "' + _m[1] + '"');
-                        _ans = _m[1];
-                    } else {
-                        // 模式3: "正确选项/答案是X" 或 "应选X"
-                        _m = _ans.match(/(?:正确选项|正确答案|应该?[是选]择?)\s*[为是：:]\s*[""「]?([^""」,，。.\s]{1,20})/i);
-                        if (_m && _m[1]) {
-                            console.log('[AI智脑Pro] 从解释中提取答案(正确选项): "' + _ans.slice(0, 40) + '..." → "' + _m[1] + '"');
-                            _ans = _m[1];
-                        } else {
-                            // 模式4: 末尾是"是/为/选X"（如 "...所以正确答案是IP"）
-                            _m = _ans.match(/[是为选]\s*[""「]?([A-Za-z\u4e00-\u9fa5]{1,20})\s*$/);
-                            if (_m && _m[1]) {
-                                console.log('[AI智脑Pro] 从解释中提取答案(尾部): "' + _ans.slice(0, 40) + '..." → "' + _m[1] + '"');
-                                _ans = _m[1];
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ★ 解析"选项N"格式：将"选项1、选项2、选项3"或"选项A、选项B"转为索引格式
-            if (/选项[\dA-Za-z]/.test(_ans)) {
-                var _optMatches = _ans.match(/选项([\dA-Za-z]+)/g);
-                if (_optMatches && _optMatches.length > 0) {
-                    var _optIndices = _optMatches.map(function(s) {
-                        var val = s.replace('选项', '');
-                        if (/^\d+$/.test(val)) {
-                            return parseInt(val, 10) - 1;  // "选项1" → 0
-                        } else if (/^[A-Za-z]$/.test(val)) {
-                            return val.toUpperCase().charCodeAt(0) - 65;  // "选项A" → 0, "选项B" → 1
-                        }
-                        return -1;
-                    }).filter(function(n) { return n >= 0; });
-                    if (_optIndices.length > 0) {
-                        console.log('[AI智脑Pro] 解析"选项N"格式: "' + _ans + '" → "' + _optIndices.join('|') + '"');
-                        _ans = _optIndices.join('|');
-                    }
-                }
-            }
-
-            // ★ 解析判断题格式的回答（如 "- A: 正确, B: 错误, C: 正确" → 提取正确选项字母）
-            // 要求字母前有分隔符（^开头/空格/逗号/换行），避免 "以I是对的？" 误匹配
-            if (/正确|对|是|√|T\b|true/i.test(_ans) && /(?:^|[\s,，、;；\n])([A-Za-z])\s*[.:：]?\s*(正确|错误|对|错|是|否|√|×)/i.test(_ans)) {
-                var _correctLetters = [];
-                var _judgeMatches = _ans.match(/(?:^|[\s,，、;；\n])([A-Za-z])\s*[.:：]?\s*(正确|对|是|√|T\b|true)/gi);
-                if (_judgeMatches) {
-                    for (var ji = 0; ji < _judgeMatches.length; ji++) {
-                        var _letterMatch = _judgeMatches[ji].match(/(?:^|[\s,，、;；\n])([A-Za-z])/);
-                        if (_letterMatch) _correctLetters.push(_letterMatch[1].toUpperCase());
-                    }
-                }
-                if (_correctLetters.length > 0) {
-                    var _extracted = _correctLetters.join('|');
-                    _ans = _extracted;
-                }
-            }
-
-            // ★ AI 答案以 "C. 选项文本" / "C、选项文本" 形式给出，且剩余文本与对应选项匹配时，简化为字母
-            if (!isFromBank && _qOptions && _qOptions.length > 0 && _ans.length > 2) {
-                var _leadOptMatch = _ans.match(/^([A-Ga-g])[.、。,，;；:：\)\]）】\s]+(.+)$/);
-                if (_leadOptMatch) {
-                    var _leadOptIdx = _leadOptMatch[1].toUpperCase().charCodeAt(0) - 65;
-                    var _leadOptRest = String(_leadOptMatch[2]).trim();
-                    if (_leadOptIdx >= 0 && _leadOptIdx < _qOptions.length && _leadOptRest.length > 0) {
-                        var _leadRestNorm = cxai_normalizeAnswer(_leadOptRest);
-                        var _leadOptNorm = cxai_normalizeAnswer(_qOptions[_leadOptIdx]);
-                        if (_leadRestNorm && _leadOptNorm && (_leadRestNorm === _leadOptNorm || _leadOptNorm.indexOf(_leadRestNorm) !== -1 || _leadRestNorm.indexOf(_leadOptNorm) !== -1)) {
-                            console.log('[AI智脑Pro] AI 答案以选项字母+文本给出且匹配选项' + (_leadOptIdx + 1) + '，简化为: ' + _leadOptMatch[1].toUpperCase());
-                            _ans = _leadOptMatch[1].toUpperCase();
-                        }
-                    }
-                }
-            }
+            var displayAns = _ans;
+            var _finalAns = _ans;
 
             // ★ 垃圾答案拦截：题库/AI 返回无意义文本时直接跳过
-            if (cxaiIsGarbageAnswer(_ans, isFromBank)) {
+            if (!preserveWhitespace && cxaiIsGarbageAnswer(_ans, isFromBank, _t, _qOptions)) {
                 console.log('[AI智脑Pro] 拦截垃圾答案(' + (isFromBank ? '题库' : 'AI') + '): "' + _ans + '"');
                 if (isFromBank) {
                     // 题库返回"正确/错误"等孤词（判断题题库答案质量差，经常与正确答案相反）：
@@ -9908,9 +10966,10 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
                     if (retryCount < 1) {
                         cxai_updateLogEntry($thinkingLog, 'AI返回无意义答案，自动重试中...', 'orange');
                         // 不标记完成，让 cxai_getAnswer 递归重试；透传 rawMode / skipModelIdx
-                        requestCompleted = true; // 先标记当前请求完成
+                        requestCompleted = true;
                         clearTimeout(longWaitTimer);
-                        setTimeout(function () {
+                        requestScope.schedule(function () {
+                            requestScope.close();
                             cxai_getAnswer(_t, _q, retryCount + 1, rawMode, skipModelIdx).then(resolve).catch(reject);
                         }, 1500);
                     } else {
@@ -9978,106 +11037,180 @@ function cxai_getAnswer(_t, _q, retryCount = 0, rawMode = false, skipModelIdx = 
         reject({ 'c': code || 0 })
     }
 
-        function _doAILogic(providerKey, modelName, skipModelIdx) {
-    // 支持重试序列：按优先级尝试多个模型
-    var retrySeq = cxai_buildRetrySequence(providerKey || _cfg.key, modelName || _cfg.model);
-    // 从 skipModelIdx 开始（换模型时跳过已尝试的）
-    if (skipModelIdx > 0 && skipModelIdx < retrySeq.length) {
-        retrySeq = retrySeq.slice(skipModelIdx);
-    }
-    var currentIdx = 0;
-    
-    function _tryNextModel() {
-        if (currentIdx >= retrySeq.length) {
-            _handleError('所有模型均尝试失败（共 ' + retrySeq.length + ' 个）', 0);
-            return;
-        }
-        
-        var seqItem = retrySeq[currentIdx];
-        currentIdx++;
-        
-        // 查找 provider
-        var seqProvider = cxai_findProviderByKey(seqItem.key);
-        if (!seqProvider) {
-            console.log('[模型重试] Provider 未找到:', seqItem.key, '跳过');
-            _tryNextModel();
-            return;
-        }
-        
-        // 查找 API Key
-        var seqApiKey = '';
-        try {
-            var _seqKeys = JSON.parse(localStorage.getItem('cxaiSetting.apiKeys') || '{}');
-            seqApiKey = _seqKeys[seqItem.key] || '';
-        } catch (e) { seqApiKey = localStorage.getItem('cxaiSetting.apiKey') || ''; }
-        if (!seqApiKey && seqProvider.isCustom && seqProvider.apiKey) seqApiKey = seqProvider.apiKey;
-        
-        if (!seqApiKey) {
-            console.log('[模型重试] Provider', seqItem.key, '无 API Key，跳过');
-            _tryNextModel();
-            return;
-        }
-        
-        // 更新当前使用的模型信息
-        var seqModel = seqItem.model;
-        var seqUrl = cxaiNormalizeEndpoint(seqProvider.endpoint);
-        var seqHeaders = {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + seqApiKey
-        };
-        var seqBody = cxaiBuildRequest('openai', _payload, { model: seqModel, temperature: _adapt.temperature, maxTokens: _adapt.maxTokens, topP: _adapt.topP, rawMode: rawMode });
-        
-        var modelLabel = seqProvider.name + ' / ' + seqModel;
-        GM_xmlhttpRequest({
-            method: 'POST', url: seqUrl, headers: seqHeaders, data: seqBody, timeout: 120000,
-            onload: function (xhr) {
-                if (requestCompleted) return;
-                if (xhr.status === 200) {
-                    try {
-                        var raw = $.parseJSON(xhr.responseText) || {};
-                        var result = cxaiParseResponse('openai', raw);
-                        if (retrySeq.length > 1) {
-                            cxai_updateLogEntry($thinkingLog, '模型 ' + modelLabel + ' 返回答案', 'green');
-                        }
-                        _handleResponse(result);
-                    } catch (e) {
-                        console.log('[模型重试] 响应解析失败，尝试下一个模型');
-                        _tryNextModel();
-                    }
-                } else if (xhr.status === 401 || xhr.status == 403) {
-                    console.log('[模型重试] API Key 无效，尝试下一个模型');
-                    _tryNextModel();
-                } else if (xhr.status === 429) {
-                    console.log('[模型重试] 请求过于频繁，尝试下一个模型');
-                    _tryNextModel();
-                } else if (xhr.status === 500) {
-                    console.log('[模型重试] 服务器错误，尝试下一个模型');
-                    _tryNextModel();
-                } else {
-                    console.log('[模型重试] HTTP', xhr.status, '尝试下一个模型');
-                    _tryNextModel();
-                }
-            },
-            ontimeout: function () {
-                if (requestCompleted) return;
-                console.log('[AI智脑Pro] GM_xmlhttpRequest ontimeout，model:', modelLabel);
-                console.log('[模型重试] 请求超时，尝试下一个模型');
-                _tryNextModel();
-            },
-            onerror: function (err) {
-                if (requestCompleted) return;
-                console.log('[AI智脑Pro] GM_xmlhttpRequest onerror，model:', modelLabel, 'error:', err);
-                console.log('[模型重试] 请求网络错误:', err && err.message ? err.message : String(err));
-                _tryNextModel();
+        function _sendAiRequest(options) {
+            if (requestCompleted || !requestScope.active()) return null;
+            var handle;
+            var wrapped = Object.assign({}, options);
+            wrapped.timeout = Math.max(1, Math.min(120000, requestScope.remaining()));
+            ['onload', 'onerror', 'ontimeout', 'onabort'].forEach(function (event) {
+                var callback = options[event];
+                wrapped[event] = function (value) {
+                    requestScope.release(handle);
+                    if (requestCompleted || !requestScope.active()) return;
+                    if (callback) callback(value);
+                    else if (event !== 'onload') _handleError('请求已中断，请检查后重试', 666);
+                };
+            });
+            try {
+                handle = GM_xmlhttpRequest(wrapped);
+                requestScope.track(handle);
+                return handle;
+            } catch (error) {
+                if (options.onerror) options.onerror(error);
+                else _handleError('无法发起模型请求，请检查接口设置', 0);
+                return null;
             }
-        });
-    }
-    
-    _tryNextModel();
-} // end _doAILogic
+        }
+
+        var _aiStarted = false;
+        function _doAILogic(providerKey, modelName, skipState) {
+            if (_aiStarted || requestCompleted || !requestScope.active()) return;
+            requestScope.usesAI = true;
+            if (!requestScope.active()) return;
+            _aiStarted = true;
+            var fullSeq = cxai_buildRetrySequence(providerKey || _cfg.key, modelName || _cfg.model);
+            var sequenceKey = fullSeq.map(function (item) { return item.key + ':' + item.model; }).join('\n');
+            var startAt = Math.max(0, Math.floor(Number(skipState && typeof skipState === 'object' ? skipState.index : skipState) || 0));
+            if (skipState && typeof skipState === 'object' && skipState.sequenceKey && skipState.sequenceKey !== sequenceKey) startAt = 0;
+            if (startAt >= fullSeq.length) {
+                _handleError(fullSeq.length ? '已尝试全部启用模型，请选择其他模型或重新搜索' : '没有可用的启用模型，请检查模型设置', 0);
+                return;
+            }
+            var currentIdx = startAt;
+            var rateRetries = Object.create(null);
+            var lastFailure = '';
+            function _tryNextModel() {
+                if (requestCompleted || !requestScope.active()) return;
+                if (currentIdx >= fullSeq.length) {
+                    if (_questionVisual && _questionVisual.imageData) {
+                        visualFailed(cxai_questionVisualError(lastFailure || '识图模型未能返回可靠答案，本题保留待核对'));
+                        return;
+                    }
+                    _handleError(lastFailure || '所有启用模型均尝试失败，请检查接口和余额', 0);
+                    return;
+                }
+                var modelIndex = currentIdx;
+                var seqItem = fullSeq[modelIndex];
+                var seqProvider = cxai_findProviderByKey(seqItem.key);
+                if (!seqProvider || !cxai_isModelEnabled(seqItem.key, seqItem.model)) {
+                    currentIdx++;
+                    _tryNextModel();
+                    return;
+                }
+                var seqApiKey = cxai_getRequestApiKey(seqItem.key, seqProvider, _cfg);
+                if (!seqApiKey) {
+                    currentIdx++;
+                    lastFailure = '模型接口未配置 API Key，请检查设置';
+                    _tryNextModel();
+                    return;
+                }
+                var seqUrl = cxaiNormalizeEndpoint(seqProvider.endpoint);
+                var visualRequest = !!(_questionVisual && _questionVisual.imageData);
+                if (visualRequest) {
+                    var visualConfig = { key: seqItem.key, model: seqItem.model, provider: seqProvider };
+                    if (seqItem.key !== _cfg.key || seqItem.model !== _cfg.model ||
+                            !cxai_visualModelCurrent(visualConfig) || !cxai_questionVisualCurrent(_questionVisual.snapshot, requestScope)) {
+                        visualFailed(cxai_questionVisualError('图片题所选模型、授权或题目已变化，保留待核对'));
+                        return;
+                    }
+                    seqUrl = cxai_visualEndpoint(seqProvider.endpoint);
+                }
+                var serviceKey = cxai_answerServiceKey(seqUrl);
+                var cooldown = Math.max(0, (_cxaiProviderBackoff[serviceKey] || 0) - Date.now());
+                if (cooldown > 0) {
+                    if (cooldown >= requestScope.remaining() - 1000) {
+                        currentIdx++;
+                        lastFailure = '接口正在限流，等待时间超过本题剩余时限，请稍后重试';
+                        _tryNextModel();
+                    } else {
+                        cxai_updateLogEntry($thinkingLog, '接口限流，等待 ' + Math.ceil(cooldown / 1000) + ' 秒后继续...', 'orange');
+                        requestScope.schedule(_tryNextModel, cooldown);
+                    }
+                    return;
+                }
+                currentIdx++;
+                var seqModel = seqItem.model;
+                var modelLabel = (seqProvider.name || seqItem.key) + ' / ' + seqModel;
+                var seqHeaders = { 'Content-Type': 'application/json' };
+                if (seqProvider.authType === 'api-key') seqHeaders['api-key'] = seqApiKey;
+                else if (seqProvider.authType === 'x-api-key') seqHeaders['x-api-key'] = seqApiKey;
+                else seqHeaders.Authorization = 'Bearer ' + seqApiKey;
+                var seqPayload = visualRequest ? cxai_questionVisualPrompt(_payload, _questionVisual.snapshot) : _payload;
+                var seqBody = cxaiBuildRequest('openai', seqPayload, {
+                    model: seqModel, temperature: _adapt.temperature, maxTokens: _adapt.maxTokens,
+                    topP: _adapt.topP, rawMode: rawMode,
+                    imageData: _questionVisual && _questionVisual.imageData || null
+                });
+                cxai_updateLogEntry($thinkingLog, '正在请求模型：' + modelLabel, 'gray');
+                var seqRequest = {
+                    method: 'POST', url: seqUrl, headers: seqHeaders, data: seqBody,
+                    onload: function (xhr) {
+                        if (visualRequest && (!cxai_questionVisualCurrent(_questionVisual.snapshot, requestScope) ||
+                                !cxai_visualModelCurrent(visualConfig))) {
+                            visualFailed(cxai_questionVisualError('题目已变化或识图授权已撤销，旧结果已丢弃'));
+                            return;
+                        }
+                        if (xhr.status >= 200 && xhr.status < 300) {
+                            try {
+                                var result = cxaiParseResponse('openai', $.parseJSON(xhr.responseText) || {});
+                                requestScope.model = { index: modelIndex, count: fullSeq.length, sequenceKey: sequenceKey,
+                                    key: seqItem.key + ':' + seqModel, label: modelLabel };
+                                cxai_updateLogEntry($thinkingLog, '模型 ' + modelLabel + ' 已返回答案', 'green');
+                                _handleResponse(result);
+                            } catch (_) {
+                                lastFailure = '模型 ' + modelLabel + ' 返回格式异常，已尝试其他模型';
+                                _tryNextModel();
+                            }
+                        } else if (xhr.status === 429) {
+                            var delay = cxai_parseRetryAfter(xhr.responseHeaders, Date.now());
+                            _cxaiProviderBackoff[serviceKey] = Date.now() + delay;
+                            lastFailure = '接口限流，请 ' + Math.ceil(delay / 1000) + ' 秒后重试';
+                            if (!rateRetries[serviceKey] && delay < requestScope.remaining() - 1000) {
+                                rateRetries[serviceKey] = true;
+                                currentIdx = modelIndex;
+                            }
+                            _tryNextModel();
+                        } else {
+                            lastFailure = (xhr.status === 401 || xhr.status === 403) ? 'API Key 无效或请求被拒绝，请检查模型设置' : '模型接口返回 HTTP ' + xhr.status;
+                            _tryNextModel();
+                        }
+                    },
+                    ontimeout: function () { lastFailure = '模型请求超时，已尝试其他模型'; _tryNextModel(); },
+                    onerror: function () { lastFailure = '模型接口连接失败，请检查网络或接口设置'; _tryNextModel(); }
+                };
+                if (visualRequest) { seqRequest.anonymous = true; seqRequest.redirect = 'error'; }
+                _sendAiRequest(seqRequest);
+            }
+            var snapshot = _visualSnapshot;
+            function visualFailed(error) {
+                if (requestCompleted || !requestScope.active()) return;
+                var message = error && error.message || '图片题信息不完整，请手动核对';
+                cxai_updateLogEntry($thinkingLog, message, 'orange');
+                _bankJudgeFallback = null;
+                reject(error && error._needsReview ? error : cxai_questionVisualError(message));
+            }
+            if (snapshot && snapshot.hasVisual) {
+                var selectedModel = fullSeq[startAt];
+                var selectedProvider = selectedModel && cxai_findProviderByKey(selectedModel.key);
+                if (!selectedModel || selectedModel.key !== _cfg.key || selectedModel.model !== _cfg.model ||
+                        !selectedProvider || !cxai_getRequestApiKey(selectedModel.key, selectedProvider, _cfg) ||
+                        !cxai_visualModelCurrent({ key: selectedModel.key, model: selectedModel.model, provider: selectedProvider })) {
+                    visualFailed(cxai_questionVisualError('检测到图片/图表题，请在设置中授权当前模型识图；本题保留待核对'));
+                    return;
+                }
+                fullSeq = [selectedModel];
+                currentIdx = 0;
+                cxai_updateLogEntry($thinkingLog, '正在准备当前题目局部图片...', 'gray');
+                cxai_prepareQuestionVisual(snapshot, requestScope).then(function (visual) {
+                    if (requestCompleted || !requestScope.active()) return;
+                    _questionVisual = visual;
+                    _tryNextModel();
+                }).catch(visualFailed);
+            } else _tryNextModel();
+        }
 
 function _doRequest(url, headers, body, format) {
-            GM_xmlhttpRequest({
+            _sendAiRequest({
                 method: 'POST', url: url, headers: headers, data: body, timeout: 120000,
                 onload: function (xhr) {
                     if (requestCompleted) return;
@@ -10132,11 +11265,34 @@ function _doRequest(url, headers, body, format) {
             return;
         }
 
+        _visualSnapshot = cxai_questionVisualSnapshot(requestScope.contextMeta, _qText, _qOptions);
+        if (_visualSnapshot.hasVisual) {
+            if (!cxai_questionVisualSetting('autoQuestionImage', true)) {
+                var disabledVisual = cxai_answerSwitchError('autoQuestionImage', false);
+                cxai_updateLogEntry($thinkingLog, disabledVisual.message, 'orange');
+                reject(disabledVisual);
+                return;
+            }
+            requestScope.visual = true;
+            if (localStorage.getItem('cxaiSetting.aiAnswerEnabled') === 'false' || !_hasAI) {
+                var visualError = cxai_questionVisualError('图片题无法可靠按纯文字匹配，未开启或配置识图模型，本题保留待核对');
+                cxai_updateLogEntry($thinkingLog, visualError.message, 'orange');
+                reject(visualError);
+                return;
+            }
+            _doAILogic(_cfg.key, _cfg.model);
+            return;
+        }
+        if (!_hasQuestionBank && !_hasAI) {
+            cxai_updateLogEntry($thinkingLog, '请先在「模型」Tab 添加模型，或开启题库', 'red');
+            reject({ c: 0 });
+            return;
+        }
         console.log('[AI智脑Pro] 开始查询题库...');
-        cxaiQueryThirdPartyApi(_qText, _qOptions, _t).then(function (tpAnswers) {
+        cxaiQueryThirdPartyApi(_qText, _qOptions, _t, requestScope).then(function (tpAnswers) {
 
             console.log('[AI智脑Pro] 题库查询完成，tpAnswers:', tpAnswers, 'requestCompleted:', requestCompleted);
-            if (requestCompleted) {
+            if (requestCompleted || !requestScope.active()) {
                 console.log('[AI智脑Pro题库] requestCompleted 已为 true，跳过处理');
                 return;
             }
@@ -10268,79 +11424,63 @@ function _doRequest(url, headers, body, format) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 var _cxaiDesktopSkipped = 0;
-function cxai_doWork(index, doms, dom) {
-    $frame_c = $(dom).contents();
-    let $CyHtml = $frame_c.find('.CeYan')
-    let TiMuList = $CyHtml.find('.TiMu')
-    $subBtn = $frame_c.find(".ZY_sub").find(".btnSubmit");
-    $saveBtn = $frame_c.find(".ZY_sub").find(".btnSave");
+function cxai_doWork(index, doms, dom, taskScope) {
+    if (taskScope && !taskScope.active()) return;
+    var doc = cxai_getAccessibleWorkDocument(dom);
+    if (!doc) { cxai_logger('测验框架无法访问，已保留任务；请检查页面后重试', 'red'); return; }
+    $frame_c = $(doc);
+    var TiMuList = $frame_c.find('.CeYan .TiMu');
+    if (!TiMuList.length) { cxai_logger('测验题目尚未加载，未执行答题或提交；请检查后重试', 'red'); return; }
+    $subBtn = $frame_c.find('.ZY_sub .btnSubmit');
+    $saveBtn = $frame_c.find('.ZY_sub .btnSave');
+    if (taskScope) { TiMuList._cxaiTaskScope = taskScope; TiMuList._cxaiWorkDoc = doc; TiMuList._cxaiWorkFrame = cxai_getOwnerWorkFrame(doc); }
     _cxaiDesktopSkipped = 0;
-    cxai_startDoWork(index, doms, 0, TiMuList)
+    _cxaiAutoSubmitBlocked = false;
+    _cxaiWriteVerificationFailed = false;
+    _cxaiChapterReviewPending = false;
+    cxai_startDoWork(index, doms, 0, TiMuList);
 }
 
 
 function cxai_startDoWork(index, doms, c, TiMuList) {
+    var taskScope = TiMuList._cxaiTaskScope;
+    if (taskScope && (!taskScope.active() || !cxai_chapterWorkDocCurrent(TiMuList._cxaiWorkDoc, TiMuList._cxaiWorkFrame))) return;
     if (cxai_isPaused()) {
         if (!_cxaiPauseMsgShown) { cxai_logger('⏸ 任务已暂停，5 秒后继续下一题...', 'warn'); _cxaiPauseMsgShown = true; }
         setTimeout(() => { cxai_startDoWork(index, doms, c, TiMuList) }, 5000);
         return;
     }
     if (c === TiMuList.length) {
-        if (localStorage.getItem('cxaiSetting.sub') === 'true' && _cxaiDesktopSkipped === 0) {
-            cxai_logger('测验处理完成，准备自动提交。', 'green')
-            setTimeout(() => {
-                $subBtn.click()
-                setTimeout(() => {
-                    $frame_c.find('#confirmSubWin > div > div > a.bluebtn').click()
-                    cxai_logger('提交成功，准备切换下一个任务。', 'green')
-                    cxai_mlist.splice(0, 1)
-                    _domList.splice(0, 1)
-                    setTimeout(() => { cxai_startDoCyWork(index + 1, doms) }, 3000)
-                }, 3000)
-            }, 5000)
-        } else if (localStorage.getItem('cxaiSetting.sub') === 'true' && localStorage.getItem('cxaiSetting.force') === 'true') {
-            cxai_logger('测验处理完成，存在无答案题目,由于用户设置了强制提交，准备自动提交。', 'red')
-            setTimeout(() => {
-                $subBtn.click()
-                setTimeout(() => {
-                    $frame_c.find('#confirmSubWin > div > div > a.bluebtn').click()
-                    cxai_logger('提交成功，准备切换下一个任务。', 'green')
-                    cxai_mlist.splice(0, 1)
-                    _domList.splice(0, 1)
-                    setTimeout(() => { cxai_startDoCyWork(index + 1, doms) }, 3000)
-                }, 3000)
-            }, 5000)
-        } else {
-            cxai_logger(_cxaiDesktopSkipped > 0 ? '存在 ' + _cxaiDesktopSkipped + ' 道未答题目，自动保存！' : '测验处理完成，自动保存！', 'green')
-            setTimeout(() => {
-                $saveBtn.click()
-                setTimeout(() => {
-                    cxai_logger('保存成功，准备切换下一个任务。', 'green')
-                    cxai_mlist.splice(0, 1)
-                    _domList.splice(0, 1)
-                    setTimeout(() => { cxai_startDoCyWork(index + 1, doms) }, 3000)
-                }, 3000)
-            }, 5000)
-        }
-        return
+        var workDoc = TiMuList[0] && TiMuList[0].ownerDocument || $frame_c[0];
+        cxai_finishChapterQuiz({
+            document: workDoc,
+            frame: cxai_getOwnerWorkFrame(workDoc),
+            saveButton: $saveBtn, submitButton: $subBtn,
+            skipped: _cxaiDesktopSkipped, taskScope: taskScope,
+            onComplete: function () { if (taskScope && taskScope.active()) cxai_switchMission(taskScope.task, taskScope); },
+            onDraft: function () {
+                if (taskScope && taskScope.active()) {
+                    if (localStorage.getItem('cxaiSetting.sub') === 'true') taskScope.cancel('work_retained');
+                    else cxai_switchMission(taskScope.task, taskScope);
+                }
+            }
+        }).then(function (confirmed) {
+            if (!confirmed && taskScope && taskScope.active()) taskScope.cancel('work_retained');
+        });
+        return;
     }
+    if (cxai_handleAdvancedQuestion($(TiMuList[c]), { index: c, total: TiMuList.length }, function () {
+        setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
+    })) return;
     let questionFull = $(TiMuList[c]).find('.Zy_TItle.clearfix > div').html() || ''
     questionFull = cxai_tidyQuestion(questionFull).replace(/<span.*?>.*?<\/span>/g, "");
     let _question = cxai_tidyQuestion(questionFull)
     let _questionImages = cxaiExtractImages(questionFull)
     if (_questionImages.length > 0) { cxai_logger('检测到题目包含 ' + _questionImages.length + ' 张图片', 'blue') }
-    let typeName = (questionFull.match(/^【(.*?)】/) || [])[1] || (questionFull.match(/(单选题|多选题|填空题|判断题|简答题|论述题)/) || [])[1] || '未知';
-    let _TimuType = {
-        单选题: 0, 单项选择题: 0, 单选: 0,
-        多选题: 1, 多项选择题: 1, 多选: 1,
-        填空题: 2, 填空: 2,
-        判断题: 3, 是非题: 3, 判断: 3,
-        简答题: 4, 简答: 4, 问答题: 4, 名词解释: 4, 论述题: 4, 论述: 4,
-        计算题: 4, 计算: 4, 分录题: 4, 资料题: 4, 作图题: 4, 其他: 4, 其它: 4, 阅读理解: 4, 阅读: 4, 阅读题: 4, 理解题: 4, 完形填空: 4, 完形: 4, 综合题: 4,
-        写作题: 5,
-        翻译题: 6
-    }[typeName]
-    cxai_currentQuestionMeta = { index: c, total: TiMuList.length, typeName: typeName, questionText: _question }
+    var desktopTypeInfo = cxai_getExamPreviewType($(TiMuList[c]));
+    let typeName = desktopTypeInfo.typeName;
+    let _TimuType = desktopTypeInfo.type;
+    cxai_trackQuestion({ index: c, total: TiMuList.length, typeName: typeName, questionText: _question }, TiMuList[c]);
     let _a = []
     let _answerTmpArr
 
@@ -10388,217 +11528,100 @@ function cxai_startDoWork(index, doms, c, TiMuList) {
 
     switch (_TimuType) {
         case 0: {
-            _answerTmpArr = $(TiMuList[c]).find('.Zy_ulTop li').find('a')
-            //遍历选项列表
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
-            });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '单选题', question: _question, options: mergedAnswers.split('|') })
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push(cxai_tidyStr($(t).html()))
-            })
-            cxai_getAnswer(_TimuType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[c]).find('.Zy_TItle.clearfix > div')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                let _i = cxaiMatchByLetter(agrs, _a.length);
-                if (_i === -1) { _i = _a.findIndex(function(item) { return item === agrs; }); }
-                if (_i === -1) { _i = cxai_findBestFuzzyMatch(_a, agrs, undefined, true); }
-                if (_i === -1) { _i = cxaiFindAnswerIndex(_a, agrs); }
-                if (_i === -1) {
-                    _cxaiDesktopSkipped++;
-                    cxai_logger('AI无法完美匹配正确答案,请手动选择，跳过', 'red')
-                } else {
-                    $(_answerTmpArr[_i]).parent().click();
-                                }
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
-            }).catch((_e) => {
-                _cxaiDesktopSkipped++;
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
+            cxai_runChoiceQuestion($(TiMuList[c]).find('.Zy_ulTop li a'), {
+                node: TiMuList[c], question: _question, type: 0, stopOnFailure: true, continueOnReview: true, title: $(TiMuList[c]).find('.Zy_TItle.clearfix > div').first(),
+                next: function () { cxai_startDoWork(index, doms, c + 1, TiMuList); },
+                retry: function () { cxai_startDoWork(index, doms, c, TiMuList); }
             });
             break;
         }
         case 1: {
-            _answerTmpArr = $(TiMuList[c]).find('.Zy_ulTop li').find('a')
-            //遍历选项列表
-            let mergedAnswers = [];
-            _answerTmpArr.each(function () {
-                var answerText = $(this).text().replace(/^[A-Z]\s*/, '').trim();
-                mergedAnswers.push(answerText);
-            });
-            mergedAnswers = mergedAnswers.join("|");
-            _question = cxai_buildPrompt({ type: '多选题', question: _question, options: mergedAnswers.split('|'), answer_format: "用'|'分割多个答案" })
-            cxai_getAnswer(_TimuType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[c]).find('.Zy_TItle.clearfix > div')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                let _multiOptions = []
-                $.each(_answerTmpArr, (i, t) => {
-                    _multiOptions.push(cxai_tidyStr($(t).html()))
-                })
-                let _matchedIndices = cxaiMatchMultipleByLetter(agrs, _multiOptions.length);
-                if (_matchedIndices.length === 0) {
-                    $.each(_multiOptions, function(i, t) {
-                        if (agrs.indexOf(_multiOptions[i]) !== -1) _matchedIndices.push(i);
-                    });
-                }
-                if (_matchedIndices.length === 0) {
-                    _matchedIndices = cxaiFindMultipleIndices(_multiOptions, agrs);
-                }
-                for (let fi = 0; fi < _matchedIndices.length; fi++) {
-                    _a.push(['A', 'B', 'C', 'D', 'E', 'F', 'G'][_matchedIndices[fi]])
-                }
-                cxaiClickOptions(_answerTmpArr, _matchedIndices,
-                    function(idx) { $(_answerTmpArr[idx]).parent().click(); },
-                    function(idx) { return ($(_answerTmpArr[idx]).parent().find('span').attr('class') || '').indexOf('check_answer_dx') !== -1; }
-                );
-                            let _onclickAttr = $(TiMuList[c]).find('.Zy_ulTop li:nth-child(1)').attr('onclick') || '';
-                let id = _onclickAttr ? cxai_getStr(_onclickAttr, 'addcheck(', ');').replace('(', '').replace(')', '') : '';
-                if (_matchedIndices.length === 0) {
-                    _cxaiDesktopSkipped++;
-                    cxai_logger('AI未能匹配任何选项，请手动选择', 'red')
-                } else if (_a.length <= 0) {
-                    _cxaiDesktopSkipped++;
-                    cxai_logger('AI无法完美匹配正确答案,请手动选择，跳过', 'red')
-                    // cxaiCfg.sub = 0
-                } else {
-                    $(TiMuList[c]).find('.Zy_ulTop').parent().find('#answer' + id).val(_a.join(""))
-                }
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
-            }).catch((_e) => {
-                _cxaiDesktopSkipped++;
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
+            cxai_runChoiceQuestion($(TiMuList[c]).find('.Zy_ulTop li a'), {
+                node: TiMuList[c], question: _question, type: 1, stopOnFailure: true, continueOnReview: true, title: $(TiMuList[c]).find('.Zy_TItle.clearfix > div').first(),
+                next: function () { cxai_startDoWork(index, doms, c + 1, TiMuList); },
+                retry: function () { cxai_startDoWork(index, doms, c, TiMuList); }
             });
             break;
         }
         case 2: {
-            _question = cxai_buildPrompt({ type: '填空题', question: _question, answer_format: "多个填空用'|'分隔" })
-            let _textareaList = $(TiMuList[c]).find('.Zy_ulTk .XztiHover1')
-            cxai_getAnswer(_TimuType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[c]).find('.Zy_TItle.clearfix > div')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                let _answerList = cxaiSplitFillAnswers(agrs, _textareaList.length)
-                $.each(_textareaList, (i, t) => {
-                    setTimeout(() => {
-                        $(t).find('#ueditor_' + i).contents().find('.view p').html(_answerList[i]);
-                        $(t).find('textarea').html('<p>' + _answerList[i] + '</p>')
-                    }, 300)
-                })
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
-            }).catch((_e) => {
-                _cxaiDesktopSkipped++;
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
+            var desktopTargets = cxai_makeDesktopFillTargets($(TiMuList[c]).find('.Zy_ulTk .XztiHover1'));
+            if (!desktopTargets.length) {
+                cxai_markQuestionFailed('未找到填空编辑器，请手动核对');
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
+                break;
+            }
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete(desktopTargets)) {
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, 30);
+                break;
+            }
+            _question = cxai_buildPrompt({ type: '填空题', question: _question, blank_count: desktopTargets.length });
+            cxai_getAnswer(_TimuType, _question).then(async function (answer) {
+                await cxai_writeFillAnswers(answer, desktopTargets);
+                cxai_logger('填空写入已核对，准备下一题', 'green');
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_startDoWork(index, doms, c, TiMuList); }, 5000); return; }
+                if (error && error._cancelled && !error._needsReview) return;
+                cxai_markQuestionFailed(error && error.message || '填空未完成，请手动核对', error);
+                if (error && error._writeVerificationFailed) return;
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
             });
             break;
         }
         case 3: {
-            _answerTmpArr = $(TiMuList[c]).find(".Zy_ulTop li").find("a");
-            let _true = "正确|是|对|√|T|ri";
-            $.each(_answerTmpArr, (i, t) => {
-                _a.push(cxai_tidyStr($(t).html()));
-            });
-            cxai_getAnswer(_TimuType, _question).then((agrs) => {
-                agrs = String(agrs)
-                if (localStorage.getItem('cxaiSetting.alterTitle') === 'true') {
-                    let timuele = $(TiMuList[c]).find('.Zy_TItle.clearfix > div')
-                    timuele.html(timuele.html() + '<p style="color:green;">📖 ' + cxaiGetDisplayAnswer(agrs, _a) + '</p>')
-                }
-                let judgeResult = cxai_parseJudgeAnswer(agrs)
-                if (judgeResult === null) {
-                    _cxaiDesktopSkipped++;
-                    cxai_logger("答案匹配出错，跳过", "red");
-                    setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
-                    return
-                }
-                let _i = cxai_findJudgeOptionIndex(_a, judgeResult === 'true');
-                if (_i === -1) {
-                    _cxaiDesktopSkipped++;
-                    cxai_logger("未匹配到正确答案，跳过", "red");
-                } else {
-                    $(_answerTmpArr[_i]).parent().click();
-                                }
-                setTimeout(() => {
-                    cxai_startDoWork(index, doms, c + 1, TiMuList);
-                }, cxaiCfg.time);
-            }).catch((_e) => {
-                _cxaiDesktopSkipped++;
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
+            cxai_runChoiceQuestion($(TiMuList[c]).find('.Zy_ulTop li a'), {
+                node: TiMuList[c], question: _question, type: 3, stopOnFailure: true, continueOnReview: true, title: $(TiMuList[c]).find('.Zy_TItle.clearfix > div').first(),
+                next: function () { cxai_startDoWork(index, doms, c + 1, TiMuList); },
+                retry: function () { cxai_startDoWork(index, doms, c, TiMuList); }
             });
             break;
         }
         case 4: {
-            let _textareaLista = $(TiMuList[c]).find('.Zy_ulTk .XztiHover1')
-            cxai_getAnswer(_TimuType, _question).then((agrs) => {
-                if (agrs === '暂无答案') {
-                    _cxaiDesktopSkipped++;
-                    // cxaiCfg.sub = 0
-                }
-                let _answerList = cxaiSplitFillAnswers(agrs, _textareaLista.length)
-                $.each(_textareaLista, (i, t) => {
-                    setTimeout(() => {
-                        $(t).find('#ueditor_' + i).contents().find('.view p').html(_answerList[i]);
-                        $(t).find('textarea').html('<p>' + _answerList[i] + '</p>')
-                    }, 300)
-                })
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
-            }).catch((_e) => {
-                _cxaiDesktopSkipped++;
-                cxai_logger('搜题失败，跳过此题', 'orange')
-                setTimeout(() => { cxai_startDoWork(index, doms, c + 1, TiMuList) }, cxaiCfg.time)
+            var textTargets = cxai_makeDesktopFillTargets($(TiMuList[c]).find('.Zy_ulTk .XztiHover1'));
+            if (!textTargets.length) {
+                cxai_markQuestionFailed('未找到文本答案编辑器，请手动核对');
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
+                break;
+            }
+            if (!cxai_isRedoMode() && cxai_fillFieldsComplete(textTargets)) {
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, 30);
+                break;
+            }
+            var textPrompt = cxai_buildPrompt({ type: '简答题', question: _question,
+                answer_format: textTargets.length > 1 ? '按输入区域顺序返回恰好' + textTargets.length + '项的JSON字符串数组，保留完整回答' : '完整回答题目要求，保留必要步骤' });
+            cxai_getAnswer(_TimuType, textPrompt).then(async function (answer) {
+                await cxai_writeFillAnswers(textTargets.length === 1 ? [String(answer)] : answer, textTargets);
+                cxai_logger('文本答案写入已核对，准备下一题', 'green');
+                setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
+            }).catch(function (error) {
+                if (error && error._paused) { setTimeout(function () { cxai_startDoWork(index, doms, c, TiMuList); }, 5000); return; }
+                if (error && error._cancelled && !error._needsReview) return;
+                cxai_markQuestionFailed(error && error.message || '文本题未完成，请手动核对', error);
+                if (!(error && error._writeVerificationFailed)) setTimeout(function () { cxai_startDoWork(index, doms, c + 1, TiMuList); }, cxaiCfg.time);
             });
+            break;
+        }
+        default:
+            cxai_markQuestionFailed('未找到该题型的可核对控件，请手动作答');
             break;
     }
 }
 
 
-// 将核心函数暴露到 unsafeWindow / window / top，供划词搜题等独立模块调用
-console.log('[AI智脑Pro] 准备暴露 cxai_getAnswer, typeof cxai_getAnswer:', typeof cxai_getAnswer);
-try {
-    if (typeof unsafeWindow !== 'undefined') {
-        unsafeWindow.cxai_getAnswer = cxai_getAnswer;
-        console.log('[AI智脑Pro] 已暴露到 unsafeWindow, typeof unsafeWindow.cxai_getAnswer:', typeof unsafeWindow.cxai_getAnswer);
-    }
-    if (typeof window !== 'undefined') {
-        window.cxai_getAnswer = cxai_getAnswer;
-        console.log('[AI智脑Pro] 已暴露到 window, typeof window.cxai_getAnswer:', typeof window.cxai_getAnswer);
-    }
-    if (typeof top !== 'undefined' && top !== window) {
-        try { top.cxai_getAnswer = cxai_getAnswer; } catch(e) { console.log('[AI智脑Pro] 暴露到 top 失败:', e.message); }
-        console.log('[AI智脑Pro] 已暴露到 top, typeof top.cxai_getAnswer:', typeof top.cxai_getAnswer);
-    }
-    // 额外暴露到 document.defaultView
-    if (typeof document !== 'undefined' && document.defaultView && document.defaultView !== window) {
-        try { document.defaultView.cxai_getAnswer = cxai_getAnswer; } catch(e) { console.log('[AI智脑Pro] 暴露到 document.defaultView 失败:', e.message); }
-    }
-} catch(e) {
-    console.error('[AI智脑Pro] 暴露 cxai_getAnswer 失败:', e.message);
-}
+// 主模块与划词模块共享沙箱闭包，不在网页 window 上注册请求入口。
+cxaiPrivateBridge.getAnswer = cxai_getAnswer;
+cxaiPrivateBridge.alert = cxaiAlert;
 
 
 // 通用文字规范化（全角→半角、引号统一、句号替换、去末尾标点、合并空白）
 // 与常见题库 formatString 对齐，提升题库匹配率
 
-}
 })();
 } catch(e) { console.warn('[AI智脑Pro] 主脚本异常已捕获:', e.message); }
 
 // ===== 自动更新检查（脚本顶层，独立于主 IIFE，不受崩溃影响） =====
 var _CXAI_UPDATE_URL = 'https://raw.githubusercontent.com/Z-Fovik-RT/chaoxing-ai/main/chaoxing-ai.user.js';
-var _CXAI_CUR_VER = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.3.14';
+var _CXAI_CUR_VER = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.4.13';
 var _CXAI_CHECK_INTERVAL = 24 * 3600 * 1000; // 24小时
 
 function _cxaiSemverCompare(a, b) {
@@ -10645,7 +11668,7 @@ function cxai_checkUpdate(force, onComplete) {
                     if (typeof onComplete === 'function') onComplete(false, null, 'HTTP ' + r.status);
                     return;
                 }
-                var m = r.responseText.match(/\/\/ @version\s+(\S+)/);
+                var m = r.responseText.match(/\/\/ @version\s+([0-9]+(?:\.[0-9]+)+(?:[-+][0-9A-Za-z.-]+)?)(?=\s|$)/);
                 if (!m) {
                     if (typeof onComplete === 'function') onComplete(false, null, '无法解析版本');
                     return;
@@ -10687,7 +11710,7 @@ function cxai_showUpdateDialog(remoteVer) {
         }
         return;
     }
-    cxaiAlert({
+    cxai_privateAlert({
         title: '发现新版本',
         html: '<div style="text-align:left;padding:0 4px;">' +
               '<p style="margin:4px 0;font-size:14px;color:#555;">当前版本：<b>' + _CXAI_CUR_VER + '</b></p>' +
@@ -10706,17 +11729,8 @@ function cxai_showUpdateDialog(remoteVer) {
     });
 }
 
-// 暴露到 unsafeWindow / window，确保面板按钮 handler 能调用
-try {
-    if (typeof unsafeWindow !== 'undefined') {
-        unsafeWindow.cxai_checkUpdate = cxai_checkUpdate;
-        unsafeWindow._CXAI_CUR_VER = _CXAI_CUR_VER;
-    }
-    if (typeof window !== 'undefined') {
-        window.cxai_checkUpdate = cxai_checkUpdate;
-        window._CXAI_CUR_VER = _CXAI_CUR_VER;
-    }
-} catch(e) {}
+cxaiPrivateBridge.checkUpdate = cxai_checkUpdate;
+cxaiPrivateBridge.version = _CXAI_CUR_VER;
 
 // 仅在顶层窗口自动检查更新
 try {
@@ -10725,15 +11739,13 @@ try {
 } catch(e) {}
 
 GM_registerMenuCommand("检查更新", function() {
-    var _curVer = (typeof unsafeWindow !== 'undefined' && unsafeWindow._CXAI_CUR_VER)
-                || (typeof window !== 'undefined' && window._CXAI_CUR_VER)
-                || '未知';
+    var _curVer = cxaiPrivateBridge.version || '未知';
     cxai_checkUpdate(true, function(hasUpdate, remoteVer, errMsg) {
         if (hasUpdate) return; // cxai_showUpdateDialog 已弹出
         if (errMsg) {
-            cxaiAlert({ title: '检查更新失败', text: errMsg + '（GitHub 在国内访问不稳定）', icon: 'error', confirmColor: '#e74c3c' });
+            cxai_privateAlert({ title: '检查更新失败', text: errMsg + '（GitHub 在国内访问不稳定）', icon: 'error', confirmColor: '#e74c3c' });
         } else {
-            cxaiAlert({ title: '已是最新版本', text: '当前版本 ' + _curVer + '（最新 ' + remoteVer + '）', icon: 'success', confirmColor: '#4CAF50' });
+            cxai_privateAlert({ title: '已是最新版本', text: '当前版本 ' + _curVer + '（最新 ' + remoteVer + '）', icon: 'success', confirmColor: '#4CAF50' });
         }
     });
 });
@@ -10744,28 +11756,8 @@ GM_registerMenuCommand("检查更新", function() {
 try { (function() {
     "use strict";
     var _isTop2 = (typeof top === 'undefined') || (top === window);
-    // 划词搜题模块：持续尝试从主脚本获取并暴露 cxai_getAnswer
-    try {
-        var _exposeTimer = setInterval(function() {
-            try {
-                var _src = (typeof unsafeWindow !== 'undefined' && unsafeWindow.cxai_getAnswer)
-                        || (typeof window !== 'undefined' && window.cxai_getAnswer)
-                        || (typeof top !== 'undefined' && top.cxai_getAnswer);
-                if (_src) {
-                    clearInterval(_exposeTimer);
-                    if (_isTop2 && !window._cxaiHuaciLogDone) {
-                        window._cxaiHuaciLogDone = true;
-                        console.log('[AI智脑Pro] 划词搜题模块：已获取到 cxai_getAnswer，type:', typeof _src);
-                    }
-                }
-            } catch (e) {
-                // 跨域时可能抛错，忽略后重试
-            }
-        }, 500);
-        // 10秒后停止重试，避免无效定时器
-        setTimeout(function() { clearInterval(_exposeTimer); }, 10000);
-    } catch (e) {
-        console.warn('[AI智脑Pro] 划词搜题模块：启动 cxai_getAnswer 获取定时器失败:', e.message);
+    if (_isTop2 && typeof cxaiPrivateBridge.getAnswer === 'function') {
+        console.log('[AI智脑Pro] 划词搜题模块：私有 AI 通道已就绪');
     }
     const KEY = "hc3_config";
     const TH_VERSION = "3.0.3";
@@ -10795,8 +11787,10 @@ try { (function() {
     }
     const config = load();
     GM_setValue(KEY, JSON.stringify(config));
+    let _cxaiCancelCutSearch = null;
     function setConfig(key, value, persist) {
         config[key] = value;
+        if (key === "cut_search" && !value && _cxaiCancelCutSearch) _cxaiCancelCutSearch();
         if (persist !== false) GM_setValue(KEY, JSON.stringify(config));
     }
     const POS_KEY = "hc3_lock_pos";
@@ -10916,32 +11910,50 @@ try { (function() {
             });
         }
     };
-    function ocrBase64(base64) {
+    function ocrBase64(base64, signal) {
         return new Promise(function(resolve, reject) {
-            GM_xmlhttpRequest({
+            let handle;
+            let done = false;
+            function finish(error, value) {
+                if (done) return;
+                done = true;
+                if (signal) signal.removeEventListener("abort", cancel);
+                if (error) reject(error); else resolve(value);
+            }
+            function cancel() {
+                const error = new Error("截图搜题已取消");
+                error._cancelled = true;
+                finish(error);
+                if (handle && typeof handle.abort === "function") handle.abort();
+            }
+            if (signal && signal.aborted) { cancel(); return; }
+            if (signal) signal.addEventListener("abort", cancel, { once: true });
+            handle = GM_xmlhttpRequest({
                 method: "POST",
                 url: "https://appwk.baidu.com/naapi/api/totxt",
                 headers: {
                     "Content-type": "application/x-www-form-urlencoded"
                 },
                 responseType: "json",
+                timeout: 15000,
                 data: "image=" + encodeURIComponent(base64),
                 onload(r) {
                     try {
-                        resolve(r.response.words_result.map(function(i) {
+                        finish(null, r.response.words_result.map(function(i) {
                             return i.words;
                         }).join(""));
                     } catch (e) {
-                        resolve("");
+                        finish(null, "");
                     }
                 },
                 onerror() {
-                    reject(new Error("OCR 请求失败"));
+                    finish(new Error("OCR 请求失败"));
                 },
                 ontimeout() {
-                    reject(new Error("OCR 请求超时"));
+                    finish(new Error("OCR 请求超时"));
                 }
             });
+            if (signal && signal.aborted && handle && typeof handle.abort === "function") handle.abort();
         });
     }
     const PANEL_CSS = `
@@ -11449,6 +12461,8 @@ try { (function() {
     let lastWord = "";
     let lastMouse = null;
     let _aiRetryIdx = 0;
+    let _aiRetrySequenceKey = '';
+    let _aiSearchRequestId = 0;
     let pollTimer = null;
     let inSettings = false;
     let prevHtml = "";
@@ -11466,8 +12480,13 @@ try { (function() {
     function initApp() {
         panel.init(function(action, el) {
             console.log('[AI智脑Pro] action 收到:', action);
-            if (action === "_closed") return stopPoll();
-            if (action === "close") return panel.close();
+            if (action === "_closed" || action === "close") {
+                _aiSearchRequestId++;
+                stopPoll();
+                if (typeof cxaiPrivateBridge !== 'undefined' && cxaiPrivateBridge.cancelAnswer) cxaiPrivateBridge.cancelAnswer(true, '搜题窗口已关闭，请求已取消');
+                if (action === "close") panel.close();
+                return;
+            }
             if (action === "lock") return panel.toggleLock();
             if (action === "open-home") return window.open("https://www.itihey.com");
             if (action === "open-url") return window.open(el.getAttribute("data-url") || "https://www.itihey.com");
@@ -11499,9 +12518,7 @@ try { (function() {
                 return;
             }
             if (action === "ai-retry") {
-                console.log('[AI智脑Pro] 触发 ai-retry，递增模型索引');
-                _aiRetryIdx++;
-                if (lastWord) aiSearch(lastWord);
+                if (lastWord) aiSearch(lastWord, true);
                 else panel.setBody(message('请先输入题目'));
                 return;
             }
@@ -11511,6 +12528,8 @@ try { (function() {
     }
     function search(word, mouse) {
         if (!word) return;
+        _aiSearchRequestId++;
+        if (typeof cxaiPrivateBridge !== 'undefined' && cxaiPrivateBridge.cancelAnswer) cxaiPrivateBridge.cancelAnswer(true, '题目已切换，旧请求已取消');
         lastWord = word;
         if (mouse) lastMouse = mouse;
         _aiRetryIdx = 0;  // 新搜索重置模型切换索引
@@ -11530,113 +12549,42 @@ try { (function() {
             panel.setBody(message(err && err.message || '搜索失败'));
         });
     }
-    function aiSearch(word) {
-        console.log('[AI智脑Pro] aiSearch 被调用');
+    function aiSearch(word, continueModels) {
         if (!word) return;
+        if (!continueModels || word !== lastWord) {
+            _aiRetryIdx = 0;
+            _aiRetrySequenceKey = '';
+        }
+        var requestId = ++_aiSearchRequestId;
         lastWord = word;
         stopPoll();
         exitSettings();
         panel.show(loading(), false);
         
-        // 优先直接读取，再逐层向上查找
-        var _getAns = null;
-        try { _getAns = window.cxai_getAnswer; } catch(e) {}
-        if (!_getAns) {
-            try { _getAns = unsafeWindow.cxai_getAnswer; } catch(e) {}
-        }
-        if (!_getAns) {
-            try { _getAns = top.cxai_getAnswer; } catch(e) {}
-        }
-        if (!_getAns) {
-            // 逐层向上遍历
-            var _w = window;
-            var _maxSteps = 10;
-            var _step = 0;
-            console.log('[AI智脑Pro] aiSearch 开始逐层查找 cxai_getAnswer');
-            while (_w && _step < _maxSteps) {
-                _step++;
-                try {
-                    if (_w.cxai_getAnswer) {
-                        _getAns = _w.cxai_getAnswer;
-                        console.log('[AI智脑Pro] aiSearch 在', _w === window ? '当前 window' : (_w === top ? 'top' : '中间层'), '找到 cxai_getAnswer, step:', _step);
-                        break;
-                    }
-                } catch (e) {
-                    console.log('[AI智脑Pro] aiSearch step', _step, '读取 cxai_getAnswer 出错:', e.message);
-                }
-                try {
-                    if (_w.top && _w.top !== _w) {
-                        _w = _w.top;
-                    } else {
-                        break;
-                    }
-                } catch (e) {
-                    console.log('[AI智脑Pro] aiSearch step', _step, '无法访问上层 window:', e.message);
-                    break;
-                }
-            }
-        }
-        
-        if (!_getAns) {
-            console.error('[AI智脑Pro] cxai_getAnswer 未找到，已遍历所有可访问 window');
-            // 最终兜底：从页面 script 标签提取函数
-            try {
-                var _scripts = document.querySelectorAll('script');
-                console.log('[AI智脑Pro] aiSearch 开始兜底提取，script 标签数量:', _scripts.length);
-                var _foundSrc = false;
-                for (var _i = 0; _i < _scripts.length; _i++) {
-                    var _src = _scripts[_i].textContent || _scripts[_i].innerText || '';
-                    if (_src.indexOf('function cxai_getAnswer') !== -1) {
-                        _foundSrc = true;
-                        console.log('[AI智脑Pro] aiSearch 发现包含 cxai_getAnswer 的 script 标签，index:', _i, 'text length:', _src.length);
-                        var _match = _src.match(/function cxai_getAnswer\([^)]*\)\s*\{[\s\S]*?\n(?=\n\s*\S|\n\s*\/\/|\n\s*\}|\n\s*function|\n\s*\/\*|\n\s*\/\/|\n\s*\}$)/);
-                        if (_match) {
-                            var _fnStr = _match[0];
-                            _fnStr = _fnStr.replace(/^function\s+cxai_getAnswer/, 'function cxai_getAnswer');
-                            console.log('[AI智脑Pro] aiSearch 提取到的函数字符串长度:', _fnStr.length, '前100字符:', _fnStr.substring(0, 100));
-                            try {
-                                var _fn = new Function('return ' + _fnStr)();
-                                if (typeof _fn === 'function') {
-                                    _getAns = _fn;
-                                    console.log('[AI智脑Pro] aiSearch 兜底成功：从 script 标签提取到 cxai_getAnswer');
-                                    break;
-                                } else {
-                                    console.warn('[AI智脑Pro] aiSearch new Function 返回的不是函数，type:', typeof _fn);
-                                }
-                            } catch (e) {
-                                console.warn('[AI智脑Pro] aiSearch new Function 构造失败:', e.message);
-                            }
-                        } else {
-                            console.warn('[AI智脑Pro] aiSearch 正则匹配失败，function 字符串前200字符:', _src.substring(_src.indexOf('function cxai_getAnswer'), _src.indexOf('function cxai_getAnswer') + 200));
-                        }
-                    }
-                }
-                if (!_foundSrc) {
-                    console.warn('[AI智脑Pro] aiSearch 未发现任何包含 cxai_getAnswer 的 script 标签');
-                }
-            } catch (e) {
-                console.warn('[AI智脑Pro] 兜底提取失败:', e.message);
-            }
-            if (!_getAns) {
-                return panel.setBody(message('AI 搜题函数未就绪，请刷新页面'));
-            }
+        var _getAns = cxaiPrivateBridge.getAnswer;
+        if (typeof _getAns !== 'function') {
+            return panel.setBody(message('AI 搜题功能未就绪，请刷新页面'));
         }
 
-        _getAns(0, word, 0, true, _aiRetryIdx).then(function(ans) {
-            // 回答成功后重置重试索引
-            _aiRetryIdx = 0;
+        _getAns(0, word, 0, true, { index: _aiRetryIdx, sequenceKey: _aiRetrySequenceKey }).then(function(ans) {
+            if (requestId !== _aiSearchRequestId) return;
+            _aiRetryIdx = ans && typeof ans._nextModelIndex === 'number' ? ans._nextModelIndex : _aiRetryIdx + 1;
+            _aiRetrySequenceKey = ans && ans._sequenceKey || _aiRetrySequenceKey;
             var html = searchBar(word);
             var answerText = (ans && typeof ans === 'object') ? (ans._answer || ans._thinking || '') : String(ans || '');
             if (answerText) {
                 html += '<div class="item"><div class="ttl-row"><span class="ttl">AI 详细解析<span class="bar"></span></span></div>' +
                     '<div class="ans"><b>' + esc(answerText) + '</b></div></div>';
-                html += '<button class="btn ghost block" data-action="ai-retry" style="margin-top:6px">换个模型重试</button>';
+                if (ans && ans._modelLabel) html += '<div class="empty">实际模型：' + esc(ans._modelLabel) + '</div>';
+                if (!ans || typeof ans._modelCount !== 'number' || _aiRetryIdx < ans._modelCount) {
+                    html += '<button class="btn ghost block" data-action="ai-retry" style="margin-top:6px">换个模型重试</button>';
+                } else html += '<div class="empty">已使用全部启用模型，可重新搜索或调整模型配置</div>';
             } else {
                 html += '<div class="empty">AI 未返回有效答案</div>';
             }
             panel.setBody(html);
         }).catch(function(err) {
-            console.log('[AI智脑Pro] cxai_getAnswer rejected:', err);
+            if (requestId !== _aiSearchRequestId) return;
             panel.setBody(message(err && err.message || 'AI 搜题失败'));
         });
     }
@@ -11789,6 +12737,7 @@ try { (function() {
     function initCutSearch(onText) {
         const keys = {};
         let overlay = null, box = null, dragging = false, sx = 0, sy = 0;
+        let captureEpoch = 0, captureController = null;
         function cleanup() {
             dragging = false;
             document.removeEventListener("mousedown", down);
@@ -11865,26 +12814,45 @@ try { (function() {
             });
         }
         function capture(left, top, width, height, mouse) {
+            if (!config.cut_search) return;
+            const epoch = ++captureEpoch;
+            if (captureController) captureController.abort();
+            const controller = captureController = new AbortController();
+            const active = () => config.cut_search && epoch === captureEpoch && !controller.signal.aborted;
             render(left, top, width, height, false).catch(function() {
+                if (!active()) return null;
                 return render(left, top, width, height, true);
             }).then(function(b64) {
-                return ocrBase64(b64).then(function(txt) {
+                if (!active() || !b64) return;
+                return ocrBase64(b64, controller.signal).then(function(txt) {
+                    if (!active()) return;
                     if (txt) onText(txt, mouse); else toast("未识别到文字，请重新框选");
                 }, function() {
+                    if (!active()) return;
                     // OCR 失败与截图失败分开归因，避免两条 toast 同时弹出
                     toast("OCR 服务请求失败，请稍后重试");
                 });
             }).catch(function(err) {
+                if (!active()) return;
                 toast("页面截图失败：" + (err && err.message || "未知原因"));
                 console.warn("[AI智脑Pro] Promise异常:", err && err.message);
             });
         }
         const MSG = "hc-cut-shot", ACK = "hc-cut-ack";
         let ackTimer = null;
+        _cxaiCancelCutSearch = function () {
+            captureEpoch++;
+            if (captureController) captureController.abort();
+            captureController = null;
+            if (ackTimer !== null) clearTimeout(ackTimer);
+            ackTimer = null;
+            for (const key in keys) delete keys[key];
+            cleanup();
+        };
         window.addEventListener("message", function(ev) {
             const d = ev.data;
             if (!d || typeof d !== "object") return;
-            if (d.type === MSG && typeof d.left === "number" && typeof d.top === "number" && typeof d.width === "number" && typeof d.height === "number") {
+            if (config.cut_search && d.type === MSG && typeof d.left === "number" && typeof d.top === "number" && typeof d.width === "number" && typeof d.height === "number") {
                 try {
                     ev.source.postMessage({
                         type: ACK
@@ -11900,6 +12868,7 @@ try { (function() {
             }
         });
         function up(e) {
+            if (!config.cut_search) { cleanup(); return; }
             if (!box || box.offsetWidth <= 0 || box.offsetHeight <= 0) {
                 cleanup();
                 return;
@@ -11968,7 +12937,8 @@ try { (function() {
         }, true);
     }
     function removeLimit() {
-        if (location.host.indexOf("chaoxing") !== -1) {
+        const isCxHost = /(?:^|\.)chaoxing\.com$/i.test(location.hostname);
+        if (isCxHost) {
             setTimeout(function() {
                 try {
                     if (unsafeWindow.UEDITOR_CONFIG) {
@@ -11977,7 +12947,7 @@ try { (function() {
                 } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || 'error'); }
             }, 2e3);
         }
-        if (location.href.indexOf("newMooc=true") !== -1 && location.host.indexOf("chaoxing") !== -1 || location.pathname.indexOf("exam/test/reVersionPaperMarkContentNew") !== -1) {
+        if (isCxHost && (location.href.indexOf("newMooc=true") !== -1 || location.pathname.indexOf("exam/test/reVersionPaperMarkContentNew") !== -1)) {
             setTimeout(function() {
                 if (document.body) document.body.removeAttribute("onselectstart");
                 document.documentElement.style.userSelect = "unset";
@@ -12404,7 +13374,13 @@ try { (function() {
         }
         return map;
     }
+    function cxai_fontDecryptEnabled() {
+        try {
+            return typeof cxaiPrivateBridge.fontEnabled === 'function' && cxaiPrivateBridge.fontEnabled();
+        } catch (_) { return false; }
+    }
     function replaceText(root, map) {
+        if (!cxai_fontDecryptEnabled()) return;
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
         const nodes = [];
         let n;
@@ -12424,6 +13400,7 @@ try { (function() {
         }
     }
     function decryptAll(map) {
+        if (!cxai_fontDecryptEnabled()) return;
         const els = document.querySelectorAll(".font-cxsecret");
         for (let i = 0; i < els.length; i++) {
             replaceText(els[i], map);
@@ -12431,6 +13408,7 @@ try { (function() {
         }
     }
     function fixChaoxingFont() {
+        if (!cxai_fontDecryptEnabled()) return;
         const styles = document.querySelectorAll("style");
         let map = null;
         for (let i = 0; i < styles.length; i++) {
@@ -12466,9 +13444,11 @@ try { (function() {
         }, 100);
     }
     function startFontFix() {
-        try {
-            fixYuketang();
-        } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || '未知'); }
+        if (config.remove_limit) {
+            try {
+                fixYuketang();
+            } catch (e) { console.warn("[AI智脑Pro] 异常:", e && e.message || '未知'); }
+        }
         setTimeout(function() {
             try {
                 fixChaoxingFont();
@@ -12518,8 +13498,9 @@ try { (function() {
     })();
     if (config.remove_limit) {
         removeLimit();
-        startFontFix();
     }
+    startFontFix();
     GM_registerMenuCommand("AI 智脑·搜题", openManual);
     GM_registerMenuCommand("AI 智脑·设置", openSettings);
 })(); } catch(e) { console.warn('[AI智脑Pro] 搜题模块异常已捕获:', e.message); }
+})();

@@ -62,7 +62,7 @@ T('宽松归一化仍让 "存储技术"=="存储方式"（供模糊匹配用）'
 T('严格归一化保留后缀 "分组交换技术"', cxai_normalizeAnswer('分组交换技术'), '分组交换技术');
 
 // ---- 6. 题库链：icodef/dxs 命中后走 __bankProcessed 信封（不再二次匹配） ----
-T('题库链 icodef 命中改用 __bankProcessed 信封', /return resolve\(\{ __bankProcessed: true, result: _bankProcessed, source: 'icodef' \}\)/.test(src), true);
+T('题库链 icodef 命中以 __bankProcessed 信封结束', /return finish\(\{ __bankProcessed: true, result: _bankProcessed, source: 'icodef' \}\)/.test(src), true);
 T('外层识别 __bankProcessed 并跳过二次匹配', src.indexOf('tpAnswers.__bankProcessed') !== -1 && src.indexOf('内层题库链已验证过匹配') !== -1, true);
 T('大学搜题酱命中前先验证匹配（solve 与 wholesearch 两处）', (src.match(/cxaiProcessBankAnswer\(answers, options, type, questionText\)/g) || []).length, 2);
 
@@ -100,7 +100,14 @@ T('填空去序号前缀: "(1) 封闭性#(2) 可再现性"', cxaiSplitFillAnswer
 T('单空不拆: "C#语言" 保持原样', cxaiSplitFillAnswers('C#语言', 1), ['C#语言']);
 T('单空不拆: 无空数信息时整串返回', cxaiSplitFillAnswers('共享资源#相互合作', undefined), ['共享资源#相互合作']);
 T('空答案返回空数组', cxaiSplitFillAnswers('', 3), []);
-T('填空流程已全部接入统一拆分函数', (src.match(/cxaiSplitFillAnswers\(/g) || []).length, 10); // 1 定义 + 9 调用
+const cxai_requireFillAnswers = new Function(extractFn('cxaiSplitFillAnswers') + extractFn('cxai_requireFillAnswers') + '; return cxai_requireFillAnswers;')();
+T('填空支持JSON数组而不复制内容', cxaiSplitFillAnswers('["甲","乙"]', 2), ['甲', '乙']);
+let fillCountRejected = false;
+try { cxai_requireFillAnswers('甲|乙', 3); } catch (_) { fillCountRejected = true; }
+T('填空数量不足必须拒绝，不能复制首空', fillCountRejected, true);
+let fillMiddleRejected = false;
+try { cxai_requireFillAnswers('甲||丙', 3); } catch (_) { fillMiddleRejected = true; }
+T('填空缺中间项必须拒绝，不能错移答案', fillMiddleRejected, true);
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
